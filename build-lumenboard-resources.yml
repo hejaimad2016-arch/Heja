@@ -1,0 +1,799 @@
+name: Build LumenBoard Resources (rootless)
+
+# Paste this one file into your repo as .github/workflows/build.yml.
+# It writes the whole project itself, builds a rootless .deb with Theos and attaches it to the run.
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Write project files
+        run: |
+          mkdir -p lbx
+          cat > lbx/Makefile <<'LBX_EOF'
+          TARGET := iphone:clang:latest:17.0
+          ARCHS = arm64 arm64e
+          THEOS_PACKAGE_SCHEME = rootless
+
+          include $(THEOS)/makefiles/common.mk
+
+          TWEAK_NAME = LumenBoardResources
+
+          LumenBoardResources_FILES = Tweak.x
+          LumenBoardResources_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+          LumenBoardResources_FRAMEWORKS = UIKit
+
+          include $(THEOS_MAKE_PATH)/tweak.mk
+          LBX_EOF
+          cat > lbx/control <<'LBX_EOF'
+          Package: com.lumenext.resources
+          Name: LumenBoard Resources (prototype)
+          Version: 0.2.0
+          Architecture: iphoneos-arm64
+          Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
+          Maintainer: lumenext
+          Author: lumenext
+          Section: Tweaks
+          Depends: mobilesubstrate, firmware (>= 17.0)
+          LBX_EOF
+          cat > lbx/LumenBoardResources.plist <<'LBX_EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Filter</key>
+            <dict>
+              <key>Bundles</key>
+              <array>
+                <string>com.apple.springboard</string>
+                <string>com.apple.Preferences</string>
+              </array>
+            </dict>
+          </dict>
+          </plist>
+          LBX_EOF
+          cat > lbx/Tweak.x <<'LBX_EOF'
+          // LumenBoard Resources Extension 0.2.0 (prototype, not compiled or tested by its author)
+          //
+          // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
+          //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
+          //   UIImages/<name>.png          replacements for UIKit images, looked up by name
+          // This tweak adds those two folders in the Settings app (and in SpringBoard, only when a listed
+          // theme has something for it) for the themes listed in
+          //   /var/jb/var/mobile/Library/LumenBoardResources/themes.txt   (one theme folder per line, top wins)
+          // Only image files are redirected. Create a file called "disable" next to themes.txt to switch it
+          // off. Start-up details and what got themed are written to log.txt / report-<process>.txt in the same
+          // folder and, for Settings, to the key LBXReport in com.apple.Preferences.plist.
+
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+
+          #define LBX_VERSION @"0.2.0"
+          #define LBX_ROOT    @"/var/jb"
+          #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
+          #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
+          #define LBX_LOG     LBX_DIR @"/log.txt"
+          #define LBX_LIST    LBX_DIR @"/themes.txt"
+          #define LBX_DISABLE LBX_DIR @"/disable"
+          #define LBX_TRACE   LBX_DIR @"/trace"
+
+          // Written to themes.txt the first time SpringBoard starts, and used when the file can't be read.
+          #define LBX_DEFAULT_LIST \
+              @"# Themes whose Bundles/ and UIImages/ folders are applied, highest priority first.\n" \
+              @"# One theme folder name per line, with or without .theme. Lines starting with # are ignored.\n" \
+              @"ayeris Settings\n" \
+              @"# Turn these on one at a time once the Settings icons work:\n" \
+              @"# Midnight Dock Black\n" \
+              @"# Midnight Square AE white 2\n" \
+              @"# Midnight UIKnob (iThemer)\n"
+
+          static NSString *gProc = @"?";
+          static dispatch_queue_t gLogQueue;
+          static NSObject *gLock;
+          static NSDictionary *gBundleIndex;  // lowercased bundle id -> { lowercased relative path -> absolute path }
+          static NSDictionary *gUIIndex;      // lowercased relative path -> absolute path, from UIImages/
+          static NSDictionary *gPrefsIndex;   // lowercased file name -> absolute path, from every Bundles/<id> that mentions "preferences"
+          static NSCache *gImageCache;        // lookup key -> UIImage or NSNull
+          static NSCache *gPathBundleCache;   // bundle folder path -> lowercased bundle id or NSNull
+          static NSMutableSet *gSeen;
+          static NSMutableDictionary *gBundleCounts;
+          static NSMutableArray *gBootLines;
+          static NSMutableArray *gHitLines;
+          static NSMutableArray *gMissLines;
+          static BOOL gBooting = YES;
+          static BOOL gActive = NO;
+          static BOOL gTrace = NO;
+          static BOOL gSettings = NO;         // running inside the Settings app
+          static int gHits = 0;
+          static int gMisses = 0;
+          static __thread BOOL tBusy = NO;    // keeps our own lookups from re-entering the hooks
+
+          #pragma mark - Logging
+
+          static void LBXLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+          static void LBXLog(NSString *format, ...) {
+              va_list args;
+              va_start(args, format);
+              NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+              va_end(args);
+              if (gLock && gBooting) {
+                  @synchronized (gLock) {
+                      if (gBootLines.count < 150) [gBootLines addObject:message];
+                  }
+              }
+              if (!gLogQueue) return;
+              NSString *proc = gProc;
+              dispatch_async(gLogQueue, ^{
+                  @autoreleasepool {
+                      static NSDateFormatter *formatter;
+                      if (!formatter) {
+                          formatter = [[NSDateFormatter alloc] init];
+                          formatter.dateFormat = @"HH:mm:ss";
+                      }
+                      NSString *line = [NSString stringWithFormat:@"%@ [%@] %@\n",
+                                        [formatter stringFromDate:[NSDate date]], proc, message];
+                      NSFileManager *fm = [NSFileManager defaultManager];
+                      if (![fm fileExistsAtPath:LBX_LOG]) {
+                          [fm createFileAtPath:LBX_LOG contents:nil attributes:nil];
+                      }
+                      NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:LBX_LOG];
+                      if (!handle) return;
+                      @try {
+                          unsigned long long size = [handle seekToEndOfFile];
+                          if (size > 300000) [handle truncateFileAtOffset:0];
+                          [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                      } @catch (NSException *exception) {
+                      }
+                      [handle closeFile];
+                  }
+              });
+          }
+
+          // Called once per distinct lookup. `path` is the themed file, or nil when nothing in the themes matched.
+          static void LBXNote(NSString *kind, NSString *bundleID, NSString *name, NSString *path) {
+              NSString *key = [NSString stringWithFormat:@"%@|%@|%@", kind, bundleID, name];
+              BOOL fresh = NO;
+              @synchronized (gLock) {
+                  if (![gSeen containsObject:key] && gSeen.count < 4000) {
+                      [gSeen addObject:key];
+                      fresh = YES;
+                      gBundleCounts[bundleID] = @([gBundleCounts[bundleID] integerValue] + 1);
+                      if (path) {
+                          gHits++;
+                          if (gHitLines.count < 80) {
+                              [gHitLines addObject:[NSString stringWithFormat:@"%@ %@ / %@ -> %@", kind, bundleID, name, path.lastPathComponent]];
+                          }
+                      } else {
+                          gMisses++;
+                          BOOL related = [bundleID rangeOfString:@"preferences"].location != NSNotFound
+                                      || [bundleID rangeOfString:@"settings"].location != NSNotFound
+                                      || gBundleIndex[bundleID] != nil;
+                          if (related && gMissLines.count < 150) {
+                              [gMissLines addObject:[NSString stringWithFormat:@"%@ %@ / %@", kind, bundleID, name]];
+                          }
+                      }
+                  }
+              }
+              if (fresh && (path || gTrace)) {
+                  LBXLog(@"%@ %@ / %@ -> %@", kind, bundleID, name, path ?: @"-");
+              }
+          }
+
+          #pragma mark - Small helpers
+
+          static BOOL LBXIsDir(NSString *path) {
+              BOOL isDir = NO;
+              return [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir;
+          }
+
+          static BOOL LBXIsFile(NSString *path) {
+              BOOL isDir = NO;
+              return [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && !isDir;
+          }
+
+          static BOOL LBXIsImageExt(NSString *ext) {
+              static NSSet *exts;
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  exts = [NSSet setWithObjects:@"png", @"jpg", @"jpeg", @"gif", nil];
+              });
+              return ext.length && [exts containsObject:ext.lowercaseString];
+          }
+
+          static int LBXScreenScale(void) {
+              return (int)([UIScreen mainScreen].scale + 0.5);
+          }
+
+          static BOOL LBXIsPad(void) {
+              return [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad;
+          }
+
+          static NSString *LBXSample(NSArray *items, NSUInteger max) {
+              if (!items.count) return @"-";
+              NSUInteger n = MIN(items.count, max);
+              NSString *text = [[items subarrayWithRange:NSMakeRange(0, n)] componentsJoinedByString:@", "];
+              if (items.count > n) {
+                  text = [text stringByAppendingFormat:@" ... (+%lu more)", (unsigned long)(items.count - n)];
+              }
+              return text;
+          }
+
+          static NSString *LBXExtSummary(NSArray *items) {
+              NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+              for (NSString *item in items) {
+                  NSString *ext = item.pathExtension.lowercaseString;
+                  if (!ext.length) continue;
+                  counts[ext] = @([counts[ext] integerValue] + 1);
+              }
+              NSMutableArray *parts = [NSMutableArray array];
+              for (NSString *ext in [counts.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                  [parts addObject:[NSString stringWithFormat:@"%@ x%@", ext, counts[ext]]];
+              }
+              return parts.count ? [parts componentsJoinedByString:@", "] : @"no files";
+          }
+
+          // "Bluetooth@2x" -> "Bluetooth" with *scale = 2. Also strips ~ipad / ~iphone in either order.
+          static NSString *LBXBaseName(NSString *stem, int *scale) {
+              NSString *s = stem;
+              int found = 0;
+              for (int pass = 0; pass < 2; pass++) {
+                  if ([s hasSuffix:@"~ipad"]) {
+                      s = [s substringToIndex:s.length - 5];
+                  } else if ([s hasSuffix:@"~iphone"]) {
+                      s = [s substringToIndex:s.length - 7];
+                  }
+                  if (!found) {
+                      if ([s hasSuffix:@"@3x"]) {
+                          found = 3;
+                          s = [s substringToIndex:s.length - 3];
+                      } else if ([s hasSuffix:@"@2x"]) {
+                          found = 2;
+                          s = [s substringToIndex:s.length - 3];
+                      }
+                  }
+              }
+              if (scale) *scale = found;
+              return s;
+          }
+
+          // File names (lowercased) to try for an image called `base`, most specific first. A theme that only
+          // ships @3x still works on a @2x screen.
+          static NSArray *LBXCandidates(NSString *base, NSString *ext, int scale, BOOL pad) {
+              NSArray *suffixes = (scale >= 3) ? @[@"@3x", @"@2x", @""]
+                                : (scale == 2) ? @[@"@2x", @"@3x", @""]
+                                               : @[@"", @"@2x", @"@3x"];
+              NSMutableArray *names = [NSMutableArray array];
+              for (NSString *suffix in suffixes) {
+                  if (pad) {
+                      [names addObject:[[NSString stringWithFormat:@"%@%@~ipad.%@", base, suffix, ext] lowercaseString]];
+                  }
+                  [names addObject:[[NSString stringWithFormat:@"%@%@.%@", base, suffix, ext] lowercaseString]];
+              }
+              return names;
+          }
+
+          static NSString *LBXLookup(NSDictionary *index, NSArray *names) {
+              for (NSString *name in names) {
+                  NSString *path = index[name];
+                  if (path) return path;
+              }
+              return nil;
+          }
+
+          #pragma mark - Theme list and index
+
+          static NSArray *LBXParseList(NSString *text) {
+              NSMutableArray *names = [NSMutableArray array];
+              for (NSString *line in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                  NSString *name = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                  if (name.length && ![name hasPrefix:@"#"]) [names addObject:name];
+              }
+              return names;
+          }
+
+          static NSArray *LBXReadList(void) {
+              NSString *text = [NSString stringWithContentsOfFile:LBX_LIST encoding:NSUTF8StringEncoding error:nil];
+              if (!text.length) text = LBX_DEFAULT_LIST;
+              return LBXParseList(text);
+          }
+
+          // Accepts "Name" or "Name.theme", whichever way the folder is named on disk.
+          static NSString *LBXResolveTheme(NSString *name) {
+              NSString *alternate = [name.pathExtension.lowercaseString isEqualToString:@"theme"]
+                  ? [name stringByDeletingPathExtension]
+                  : [name stringByAppendingPathExtension:@"theme"];
+              for (NSString *candidate in @[name, alternate]) {
+                  NSString *path = [LBX_THEMES stringByAppendingPathComponent:candidate];
+                  if (LBXIsDir(path)) return path;
+              }
+              return nil;
+          }
+
+          // Adds every file under `dir` to `index`; a file that is already there (from a better theme) is kept.
+          static NSArray *LBXIndexDirectory(NSString *dir, NSMutableDictionary *index, BOOL fileNameOnly) {
+              NSArray *subpaths = [[NSFileManager defaultManager] subpathsOfDirectoryAtPath:dir error:nil];
+              for (NSString *sub in subpaths) {
+                  NSString *absolute = [dir stringByAppendingPathComponent:sub];
+                  if (!LBXIsFile(absolute)) continue;
+                  NSString *key = (fileNameOnly ? sub.lastPathComponent : sub).lowercaseString;
+                  if (!index[key]) index[key] = absolute;
+              }
+              return subpaths;
+          }
+
+          static void LBXBuildIndex(NSArray *themeNames) {
+              NSFileManager *fm = [NSFileManager defaultManager];
+              NSMutableDictionary *bundles = [NSMutableDictionary dictionary];
+              NSMutableDictionary *ui = [NSMutableDictionary dictionary];
+              NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
+
+              for (NSString *name in themeNames) {
+                  NSString *root = LBXResolveTheme(name);
+                  if (!root) {
+                      LBXLog(@"theme '%@': not found in %@", name, LBX_THEMES);
+                      continue;
+                  }
+                  NSArray *top = [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)];
+                  LBXLog(@"theme '%@' contains: %@", root.lastPathComponent, LBXSample(top, 20));
+
+                  NSString *bundlesDir = [root stringByAppendingPathComponent:@"Bundles"];
+                  for (NSString *bundleID in [fm contentsOfDirectoryAtPath:bundlesDir error:nil]) {
+                      NSString *dir = [bundlesDir stringByAppendingPathComponent:bundleID];
+                      if (!LBXIsDir(dir)) continue;
+                      NSString *key = bundleID.lowercaseString;
+                      NSMutableDictionary *index = bundles[key];
+                      if (!index) {
+                          index = [NSMutableDictionary dictionary];
+                          bundles[key] = index;
+                      }
+                      NSArray *files = LBXIndexDirectory(dir, index, NO);
+                      if ([key rangeOfString:@"preferences"].location != NSNotFound) {
+                          LBXIndexDirectory(dir, prefs, YES);
+                      }
+                      LBXLog(@"  Bundles/%@: %lu items (%@) e.g. %@", bundleID, (unsigned long)files.count,
+                             LBXExtSummary(files), LBXSample(files, 8));
+                  }
+
+                  NSString *uiDir = [root stringByAppendingPathComponent:@"UIImages"];
+                  if (LBXIsDir(uiDir)) {
+                      NSArray *files = LBXIndexDirectory(uiDir, ui, NO);
+                      LBXLog(@"  UIImages: %lu items (%@) e.g. %@", (unsigned long)files.count,
+                             LBXExtSummary(files), LBXSample(files, 8));
+                  }
+              }
+              gBundleIndex = bundles;
+              gUIIndex = ui;
+              gPrefsIndex = prefs;
+              LBXLog(@"index: %lu bundle ids, %lu UIImages files, %lu Settings file names",
+                     (unsigned long)bundles.count, (unsigned long)ui.count, (unsigned long)prefs.count);
+          }
+
+          #pragma mark - Finding out where LumenBoard keeps its settings (log only, nothing is applied from it)
+
+          static void LBXLogPlist(NSString *path) {
+              if (![path.pathExtension.lowercaseString isEqualToString:@"plist"]) return;
+              NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];
+              if (![dict isKindOfClass:[NSDictionary class]]) {
+                  LBXLog(@"  %@: not readable as a plist", path.lastPathComponent);
+                  return;
+              }
+              LBXLog(@"  %@: %lu keys", path.lastPathComponent, (unsigned long)dict.count);
+              NSUInteger shown = 0;
+              for (id key in [dict.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                  if (shown++ >= 60) {
+                      LBXLog(@"    ...");
+                      break;
+                  }
+                  id value = dict[key];
+                  if ([value isKindOfClass:[NSArray class]]) {
+                      NSArray *array = value;
+                      if (array.count <= 40) {
+                          NSMutableArray *parts = [NSMutableArray array];
+                          for (id element in array) {
+                              [parts addObject:[element isKindOfClass:[NSString class]] ? element : NSStringFromClass([element class])];
+                          }
+                          LBXLog(@"    %@ = array(%lu): %@", key, (unsigned long)array.count, [parts componentsJoinedByString:@" | "]);
+                      } else {
+                          LBXLog(@"    %@ = array(%lu)", key, (unsigned long)array.count);
+                      }
+                  } else if ([value isKindOfClass:[NSDictionary class]]) {
+                      LBXLog(@"    %@ = dict(%lu keys)", key, (unsigned long)[(NSDictionary *)value count]);
+                  } else if ([value isKindOfClass:[NSString class]] || [value isKindOfClass:[NSNumber class]]) {
+                      LBXLog(@"    %@ = %@", key, value);
+                  } else {
+                      LBXLog(@"    %@ = <%@>", key, NSStringFromClass([value class]));
+                  }
+              }
+          }
+
+          static void LBXLogLumenBoardFiles(void) {
+              NSFileManager *fm = [NSFileManager defaultManager];
+              NSArray *dirs = @[LBX_ROOT @"/var/mobile/Library/Preferences",
+                                @"/var/mobile/Library/Preferences",
+                                LBX_ROOT @"/var/mobile/Library",
+                                @"/var/mobile/Library"];
+              NSUInteger found = 0;
+              for (NSString *dir in dirs) {
+                  for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                      if ([item.lowercaseString rangeOfString:@"lumen"].location == NSNotFound) continue;
+                      found++;
+                      NSString *path = [dir stringByAppendingPathComponent:item];
+                      if (LBXIsDir(path)) {
+                          NSArray *inside = [fm contentsOfDirectoryAtPath:path error:nil];
+                          LBXLog(@"LumenBoard folder %@: %lu items: %@", path, (unsigned long)inside.count, LBXSample(inside, 15));
+                          NSUInteger plists = 0;
+                          for (NSString *name in inside) {
+                              if ([name.pathExtension.lowercaseString isEqualToString:@"plist"] && plists++ < 6) {
+                                  LBXLogPlist([path stringByAppendingPathComponent:name]);
+                              }
+                          }
+                      } else {
+                          LBXLog(@"LumenBoard file %@", path);
+                          LBXLogPlist(path);
+                      }
+                  }
+              }
+              if (!found) LBXLog(@"no LumenBoard folders or plists found in the usual places");
+          }
+
+          #pragma mark - Lookups
+
+          static UIImage *LBXLoadImage(NSString *path) {
+              NSData *data = [NSData dataWithContentsOfFile:path];
+              if (!data.length) return nil;
+              NSString *file = path.lastPathComponent;
+              CGFloat scale = 1.0;
+              if ([file rangeOfString:@"@3x"].location != NSNotFound) scale = 3.0;
+              else if ([file rangeOfString:@"@2x"].location != NSNotFound) scale = 2.0;
+              return [UIImage imageWithData:data scale:scale];
+          }
+
+          // Bundles/<bundle id>/<file> for NSBundle resource lookups (image files only).
+          static NSString *LBXThemedBundlePath(NSBundle *bundle, NSString *name, NSString *ext, NSString *subdir) {
+              if (!gActive || !gBundleIndex.count || !name.length || tBusy) return nil;
+              NSString *fileExt = (ext.length ? ext : name.pathExtension).lowercaseString;
+              if (!LBXIsImageExt(fileExt)) return nil;
+
+              NSString *result = nil;
+              tBusy = YES;
+              @try {
+                  NSString *bundleID = bundle.bundleIdentifier.lowercaseString;
+                  NSDictionary *index = bundleID.length ? gBundleIndex[bundleID] : nil;
+                  if (index) {
+                      NSString *stem = ext.length ? name : [name stringByDeletingPathExtension];
+                      if (subdir.length) stem = [subdir stringByAppendingPathComponent:stem];
+                      int wanted = 0;
+                      NSString *base = LBXBaseName(stem, &wanted);
+                      result = LBXLookup(index, LBXCandidates(base, fileExt, wanted ? wanted : LBXScreenScale(), LBXIsPad()));
+                      LBXNote(@"path", bundleID, [stem stringByAppendingPathExtension:fileExt], result);
+                  }
+              } @catch (NSException *exception) {
+                  result = nil;
+              }
+              tBusy = NO;
+              return result;
+          }
+
+          // Finds the bundle a file path lives in: ".../Preferences.framework/Bluetooth@2x.png" -> its bundle id
+          // and "Bluetooth@2x.png".
+          static NSString *LBXBundleIDForPath(NSString *path, NSString **relative) {
+              NSArray *parts = path.pathComponents;
+              for (NSInteger i = (NSInteger)parts.count - 2; i >= 1; i--) {
+                  NSString *ext = ((NSString *)parts[i]).pathExtension.lowercaseString;
+                  if (!([ext isEqualToString:@"framework"] || [ext isEqualToString:@"app"] ||
+                        [ext isEqualToString:@"bundle"] || [ext isEqualToString:@"appex"])) {
+                      continue;
+                  }
+                  NSString *dir = [NSString pathWithComponents:[parts subarrayWithRange:NSMakeRange(0, (NSUInteger)i + 1)]];
+                  NSString *bundleID = nil;
+                  id cached = [gPathBundleCache objectForKey:dir];
+                  if (cached) {
+                      bundleID = (cached == [NSNull null]) ? nil : cached;
+                  } else {
+                      bundleID = [NSBundle bundleWithPath:dir].bundleIdentifier.lowercaseString;
+                      [gPathBundleCache setObject:(bundleID ?: (id)[NSNull null]) forKey:dir];
+                  }
+                  if (relative) {
+                      *relative = [NSString pathWithComponents:
+                                   [parts subarrayWithRange:NSMakeRange((NSUInteger)i + 1, parts.count - (NSUInteger)i - 1)]];
+                  }
+                  return bundleID;
+              }
+              return nil;
+          }
+
+          // +imageWithContentsOfFile: for a file inside a bundle that a theme has a Bundles/<id> folder for.
+          static UIImage *LBXThemedFileImage(NSString *path) {
+              if (!gActive || !gBundleIndex.count || tBusy || path.length < 6) return nil;
+              NSString *ext = path.pathExtension.lowercaseString;
+              if (!LBXIsImageExt(ext)) return nil;
+
+              UIImage *image = nil;
+              tBusy = YES;
+              @try {
+                  id cached = [gImageCache objectForKey:path];
+                  if (cached) {
+                      image = (cached == [NSNull null]) ? nil : cached;
+                  } else {
+                      NSString *relative = nil;
+                      NSString *bundleID = LBXBundleIDForPath(path, &relative);
+                      NSDictionary *index = bundleID.length ? gBundleIndex[bundleID] : nil;
+                      NSString *themed = nil;
+                      if (index && relative.length) {
+                          int wanted = 0;
+                          NSString *base = LBXBaseName([relative stringByDeletingPathExtension], &wanted);
+                          themed = LBXLookup(index, LBXCandidates(base, ext, wanted ? wanted : LBXScreenScale(), LBXIsPad()));
+                      }
+                      image = themed ? LBXLoadImage(themed) : nil;
+                      [gImageCache setObject:(image ?: (id)[NSNull null]) forKey:path];
+                      if (index || gTrace) {
+                          LBXNote(@"file", bundleID ?: @"?", relative ?: path.lastPathComponent, image ? themed : nil);
+                      }
+                  }
+              } @catch (NSException *exception) {
+                  image = nil;
+              }
+              tBusy = NO;
+              return image;
+          }
+
+          // Where to look for an image called `name` in bundle `bundleID`.
+          static NSString *LBXImagePath(NSString *bundleID, NSString *name, int scale, BOOL pad) {
+              NSString *ext = name.pathExtension.lowercaseString;
+              NSString *stem = name;
+              if (LBXIsImageExt(ext)) {
+                  stem = [name stringByDeletingPathExtension];
+              } else {
+                  ext = @"png";
+              }
+              NSArray *names = LBXCandidates(LBXBaseName(stem, NULL), ext, scale, pad);
+
+              NSString *path = bundleID.length ? LBXLookup(gBundleIndex[bundleID], names) : nil;
+              // Inside Settings, also accept a Settings icon from any of the theme's preferences folders by name.
+              if (!path && gSettings && gPrefsIndex.count) path = LBXLookup(gPrefsIndex, names);
+              // UIImages/ only applies to Apple's own bundles, so app images with common names are left alone.
+              if (!path && gUIIndex.count && [bundleID hasPrefix:@"com.apple."]) path = LBXLookup(gUIIndex, names);
+              return path;
+          }
+
+          static UIImage *LBXThemedImage(NSBundle *bundle, NSString *name, UITraitCollection *traits) {
+              if ((!gActive && !gTrace) || !name.length || tBusy) return nil;
+              NSBundle *source = bundle ?: [NSBundle mainBundle];
+              NSString *bundleID = source.bundleIdentifier.lowercaseString ?: @"";
+              BOOL relevant = gBundleIndex[bundleID] != nil || gSettings ||
+                              (gUIIndex.count && [bundleID hasPrefix:@"com.apple."]);
+              if (!relevant && !gTrace) return nil;
+
+              UIImage *image = nil;
+              tBusy = YES;
+              @try {
+                  int scale = traits.displayScale > 0 ? (int)(traits.displayScale + 0.5) : LBXScreenScale();
+                  BOOL pad = LBXIsPad();
+                  NSString *key = [NSString stringWithFormat:@"%@|%@|%d|%d", bundleID, name, scale, pad];
+                  id cached = [gImageCache objectForKey:key];
+                  if (cached) {
+                      image = (cached == [NSNull null]) ? nil : cached;
+                  } else {
+                      NSString *path = gActive ? LBXImagePath(bundleID, name, scale, pad) : nil;
+                      image = path ? LBXLoadImage(path) : nil;
+                      [gImageCache setObject:(image ?: (id)[NSNull null]) forKey:key];
+                      LBXNote(@"image", bundleID, name, image ? path : nil);
+                  }
+              } @catch (NSException *exception) {
+                  image = nil;
+              }
+              tBusy = NO;
+              return image;
+          }
+
+          #pragma mark - Report (this is what to send back if icons don't change)
+
+          static NSString *LBXBuildReport(void) {
+              NSMutableString *report = [NSMutableString string];
+              [report appendFormat:@"LumenBoardResources %@ in %@, %@\n", LBX_VERSION, gProc, [NSDate date]];
+              [report appendFormat:@"active=%d settingsFallback=%d bundleIDs=%lu uiFiles=%lu settingsFiles=%lu\n",
+               (int)gActive, (int)gSettings, (unsigned long)gBundleIndex.count,
+               (unsigned long)gUIIndex.count, (unsigned long)gPrefsIndex.count];
+              @synchronized (gLock) {
+                  [report appendFormat:@"lookups: %d themed, %d not themed\n", gHits, gMisses];
+                  NSArray *ids = [gBundleCounts keysSortedByValueUsingComparator:^NSComparisonResult(id a, id b) {
+                      return [b compare:a];
+                  }];
+                  NSMutableArray *top = [NSMutableArray array];
+                  for (NSString *bundleID in ids) {
+                      if (top.count >= 25) break;
+                      [top addObject:[NSString stringWithFormat:@"%@=%@", bundleID, gBundleCounts[bundleID]]];
+                  }
+                  [report appendFormat:@"bundles that asked for images: %@\n", top.count ? [top componentsJoinedByString:@", "] : @"none"];
+                  [report appendString:@"\nSTART-UP\n"];
+                  for (NSString *line in gBootLines) [report appendFormat:@"%@\n", line];
+                  [report appendString:@"\nTHEMED\n"];
+                  for (NSString *line in gHitLines) [report appendFormat:@"%@\n", line];
+                  [report appendString:@"\nNOT THEMED (Settings related)\n"];
+                  for (NSString *line in gMissLines) [report appendFormat:@"%@\n", line];
+              }
+              return report;
+          }
+
+          static void LBXPersistReport(void) {
+              @autoreleasepool {
+                  NSString *report = LBXBuildReport();
+                  if (![gProc isEqualToString:@"SpringBoard"]) {
+                      [[NSUserDefaults standardUserDefaults] setObject:report forKey:@"LBXReport"];
+                  }
+                  NSString *path = [NSString stringWithFormat:@"%@/report-%@.txt", LBX_DIR, gProc];
+                  [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              }
+          }
+
+          static void LBXScheduleReports(void) {
+              for (NSNumber *delay in @[@5, @15, @45, @120]) {
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                      LBXPersistReport();
+                  });
+              }
+          }
+
+          #pragma mark - Hooks
+
+          %hook UIImage
+
+          + (UIImage *)imageNamed:(NSString *)name {
+              UIImage *themed = LBXThemedImage(nil, name, nil);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          + (UIImage *)imageNamed:(NSString *)name inBundle:(NSBundle *)bundle compatibleWithTraitCollection:(UITraitCollection *)traits {
+              UIImage *themed = LBXThemedImage(bundle, name, traits);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          + (UIImage *)imageNamed:(NSString *)name inBundle:(NSBundle *)bundle withConfiguration:(UIImageConfiguration *)configuration {
+              UIImage *themed = LBXThemedImage(bundle, name, configuration.traitCollection);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          + (UIImage *)imageWithContentsOfFile:(NSString *)path {
+              UIImage *themed = LBXThemedFileImage(path);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          %end
+
+          %hook NSBundle
+
+          - (NSString *)pathForResource:(NSString *)name ofType:(NSString *)ext {
+              NSString *themed = LBXThemedBundlePath(self, name, ext, nil);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          - (NSString *)pathForResource:(NSString *)name ofType:(NSString *)ext inDirectory:(NSString *)subpath {
+              NSString *themed = LBXThemedBundlePath(self, name, ext, subpath);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          - (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)ext {
+              NSString *themed = LBXThemedBundlePath(self, name, ext, nil);
+              if (themed) return [NSURL fileURLWithPath:themed];
+              return %orig;
+          }
+
+          - (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)ext subdirectory:(NSString *)subpath {
+              NSString *themed = LBXThemedBundlePath(self, name, ext, subpath);
+              if (themed) return [NSURL fileURLWithPath:themed];
+              return %orig;
+          }
+
+          %end
+
+          %ctor {
+              @autoreleasepool {
+                  gProc = NSProcessInfo.processInfo.processName ?: @"?";
+                  gLock = [[NSObject alloc] init];
+                  gBootLines = [NSMutableArray array];
+                  gHitLines = [NSMutableArray array];
+                  gMissLines = [NSMutableArray array];
+                  gBundleCounts = [NSMutableDictionary dictionary];
+                  gSeen = [NSMutableSet set];
+                  gImageCache = [[NSCache alloc] init];
+                  gImageCache.countLimit = 800;
+                  gPathBundleCache = [[NSCache alloc] init];
+                  gPathBundleCache.countLimit = 200;
+
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  [fm createDirectoryAtPath:LBX_DIR withIntermediateDirectories:YES attributes:nil error:nil];
+                  gLogQueue = dispatch_queue_create("lumenext.resources.log", DISPATCH_QUEUE_SERIAL);
+
+                  BOOL isSpringBoard = [gProc isEqualToString:@"SpringBoard"];
+                  gSettings = [gProc isEqualToString:@"Preferences"];
+
+                  if ([fm fileExistsAtPath:LBX_DISABLE]) {
+                      LBXLog(@"disabled: the file 'disable' exists, doing nothing");
+                  } else {
+                      gTrace = [fm fileExistsAtPath:LBX_TRACE];
+                      if (isSpringBoard && ![fm fileExistsAtPath:LBX_LIST]) {
+                          [LBX_DEFAULT_LIST writeToFile:LBX_LIST atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                      }
+
+                      NSArray *names = LBXReadList();
+                      LBXLog(@"%@ start in %@: %lu themes listed%@", LBX_VERSION, gProc, (unsigned long)names.count,
+                             gTrace ? @", trace on" : @"");
+                      LBXBuildIndex(names);
+                      if (isSpringBoard) LBXLogLumenBoardFiles();
+
+                      // SpringBoard has no use for a pack that only holds Settings files, so it stays untouched then.
+                      BOOL settingsOnly = YES;
+                      for (NSString *bundleID in gBundleIndex) {
+                          if ([bundleID rangeOfString:@"preferences"].location == NSNotFound) settingsOnly = NO;
+                      }
+                      if (isSpringBoard) {
+                          gActive = gUIIndex.count > 0 || (gBundleIndex.count > 0 && !settingsOnly);
+                      } else {
+                          gActive = gBundleIndex.count > 0 || gUIIndex.count > 0;
+                      }
+                      LBXLog(@"%@", gActive ? @"active" : @"inactive: nothing in the listed themes applies to this process");
+                      gBooting = NO;
+
+                      if (!isSpringBoard) LBXScheduleReports();
+                      if (gActive || gTrace) {
+                          %init;
+                      }
+                  }
+                  gBooting = NO;
+              }
+          }
+          LBX_EOF
+          cat > lbx/README.md <<'LBX_EOF'
+          # LumenBoard Resources (prototype 0.2.0)
+
+          Adds the two non-icon theme folders that LumenBoard does not read:
+
+          - `Bundles/<bundle id>/...`  files that replace images inside a system bundle (Settings icons, docks, badges)
+          - `UIImages/<name>.png`      replacements for UIKit images by name
+
+          It is aimed at the Settings app. SpringBoard is only touched when a listed theme has files for it.
+          Images only (png, jpg, gif). Not handled: `AnemoneEffects` (LumenBoard 1.1.0+ does those itself),
+          `Folders/`, fonts, labels, status bar, plists, material recipes.
+
+          Everything lives in `/var/jb/var/mobile/Library/LumenBoardResources/`:
+
+          - `themes.txt`             theme folders to read, top = highest priority (created on first respring, edit it)
+          - `log.txt`                what was found inside each theme and what got applied
+          - `report-Preferences.txt` what the Settings app looked up and what got themed (if Settings may write there)
+          - `trace`                  create an empty file with this name to log every image lookup (debugging only)
+          - `disable`                create an empty file with this name to switch the tweak off
+
+          If the Settings icons do not change: open Settings, wait about 15 seconds, then send
+          `report-Preferences.txt`, or the value of the key `LBXReport` in
+          `/var/mobile/Library/Preferences/com.apple.Preferences.plist`.
+
+          Build: `make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless` with Theos,
+          or run the GitHub Actions workflow and download the .deb it produces.
+          LBX_EOF
+
+      - name: Install Theos
+        run: |
+          brew install ldid dpkg make xz
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build rootless package
+        working-directory: lbx
+        run: gmake package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumenBoardResources-deb
+          path: lbx/packages/*.deb
