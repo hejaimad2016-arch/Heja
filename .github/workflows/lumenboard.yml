@@ -32,7 +32,7 @@ jobs:
           cat > lbx/control <<'LBX_EOF'
           Package: com.lumenext.resources
           Name: LumenBoard Resources (prototype)
-          Version: 0.3.0
+          Version: 0.3.1
           Architecture: iphoneos-arm64
           Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
           Maintainer: lumenext
@@ -57,7 +57,7 @@ jobs:
           </plist>
           LBX_EOF
           cat > lbx/Tweak.x <<'LBX_EOF'
-          // LumenBoard Resources Extension 0.3.0 (prototype, built on GitHub but not tested by its author)
+          // LumenBoard Resources Extension 0.3.1 (prototype, built on GitHub but not tested by its author)
           //
           // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
           //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
@@ -74,11 +74,18 @@ jobs:
           // icon-sized image views inside its rows, matches the row title ("Wi-Fi") against the icon file names
           // of the theme's Settings folders and swaps the image. The report lists every row it saw, what its
           // image was and why it did or did not match, so the next version can be aimed properly.
+          //
+          // 0.3.1: the 0.3.0 report showed that the rows of Settings > General carry a PSSpecifier with an
+          // iconUTTypeIdentifier ("com.apple.graphic-icon.software-update") and get their icon lazily from the
+          // system, and that the theme has no icons for most of those rows. Rows are now also matched by the last
+          // part of that identifier and by the specifier id, the alias list follows the theme's real file names,
+          // icon-sized images that are not inside a row are listed too, and the report is kept up to date every
+          // few seconds (it also lists which view classes make up the screen).
 
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
 
-          #define LBX_VERSION @"0.3.0"
+          #define LBX_VERSION @"0.3.1"
           #define LBX_ROOT    @"/var/jb"
           #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
           #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
@@ -122,6 +129,13 @@ jobs:
           static NSMutableArray *gRowLines;   // one line per icon-sized image seen inside a table or list row
           static NSMutableSet *gRowTitles;    // row titles that already have a line in gRowLines
           static NSMutableArray *gTreeLines;  // view trees of the first few rows
+          static NSMutableArray *gOrphanLines;   // icon-sized images that are not inside a row (or have no title)
+          static NSMutableSet *gOrphanKeys;
+          static NSMutableArray *gStatsTexts;    // what kinds of views made up the screen (distinct snapshots)
+          static BOOL gDirty = NO;               // something new for the report since it was last written
+          static int gSweepCount = 0;
+          static CFAbsoluteTime gLastPersist = 0;
+          static dispatch_source_t gSweepTimer;
 
           #pragma mark - Logging
 
@@ -627,45 +641,59 @@ jobs:
               gStemByKey = table;
           }
 
-          // Names that older iOS versions used for rows the current Settings titles differently.
+          // Names the current Settings uses for rows that the theme (made for an older iOS) calls something else.
+          // Both sides are letters+digits only; the right side has to be an icon the theme really has.
           static NSDictionary *LBXAliases(void) {
               static NSDictionary *aliases;
               static dispatch_once_t once;
               dispatch_once(&once, ^{
                   aliases = @{
-                      @"airplanemode":          @[@"airplane", @"flightmode"],
-                      @"displaybrightness":     @[@"brightness", @"display"],
-                      @"homescreenapplibrary":  @[@"homescreen", @"springboard"],
-                      @"multitaskinggestures":  @[@"multitasking", @"gestures"],
-                      @"faceidpasscode":        @[@"touchid", @"faceid", @"passcode"],
+                      @"airplanemode":          @[@"airplane"],
+                      @"battery":               @[@"batteryusage"],
+                      @"displaybrightness":     @[@"display"],
+                      @"displayandbrightness":  @[@"display"],
+                      @"homescreenapplibrary":  @[@"springboard", @"home"],
+                      @"homescreen":            @[@"springboard", @"home"],
+                      @"faceidpasscode":        @[@"touchid", @"passcode"],
                       @"touchidpasscode":       @[@"touchid", @"passcode"],
                       @"privacysecurity":       @[@"privacy"],
                       @"soundshaptics":         @[@"sounds", @"sound"],
-                      @"sirisearch":            @[@"siri", @"search"],
+                      @"sirisearch":            @[@"siri"],
                       @"appleintelligencesiri": @[@"siri"],
                       @"notifications":         @[@"notificationcenter"],
-                      @"focus":                 @[@"donotdisturb"],
-                      @"mobiledata":            @[@"cellular", @"carriersettings"],
-                      @"cellular":              @[@"carriersettings"],
-                      @"personalhotspot":       @[@"hotspot", @"internettethering"],
-                      @"walletapplepay":        @[@"passbook", @"wallet"],
-                      @"appstore":              @[@"itunesandappstore", @"itunes"]
+                      @"focus":                 @[@"dnd"],
+                      @"donotdisturb":          @[@"dnd"],
+                      @"mobiledata":            @[@"cellulardata", @"carrier", @"carriersettings"],
+                      @"cellular":              @[@"cellulardata", @"carrier", @"carriersettings"],
+                      @"mobileservice":         @[@"cellulardata", @"carrier", @"carriersettings"],
+                      @"personalhotspot":       @[@"hotspot"],
+                      @"walletapplepay":        @[@"wallet"],
+                      @"emergencysos":          @[@"sos"],
+                      @"exposurenotifications": @[@"exposurenotification"],
+                      @"tv":                    @[@"tvapp"],
+                      @"videos":                @[@"video"],
+                      @"about":                 @[@"iconabout"],
+                      @"findmyiphone":          @[@"findmy", @"fmip"],
+                      @"applemusic":            @[@"mediaapplemusic", @"music"]
                   };
               });
               return aliases;
           }
 
-          // The theme's icon stem for a row title, or nil.
-          static NSString *LBXMatchStem(NSString *title) {
-              NSString *key = LBXAlnum(title);
-              if (key.length < 2) return nil;
+          // The theme's icon stem for one name: the name itself, or one of its aliases.
+          static NSString *LBXStemForKey(NSString *key) {
               NSString *hit = gStemByKey[key];
               if (hit) return hit;
               for (NSString *alt in LBXAliases()[key]) {
                   hit = gStemByKey[alt];
                   if (hit) return hit;
               }
-              // The title contains an icon name ("Siri & Search" contains "siri"): leftmost wins, then longest.
+              return nil;
+          }
+
+          // The name contains an icon name ("Siri & Search" contains "siri"): leftmost wins, then longest.
+          static NSString *LBXContainedStem(NSString *key) {
+              NSString *hit = nil;
               NSUInteger bestPos = NSNotFound;
               NSUInteger bestLen = 0;
               for (NSString *stemKey in gStemByKey) {
@@ -681,14 +709,25 @@ jobs:
               return hit;
           }
 
+          // The theme's icon stem for a row, from its names (best first), or nil.
+          static NSString *LBXMatchStem(NSArray *keys, BOOL allowContains) {
+              for (NSString *key in keys) {
+                  if (key.length < 2) continue;
+                  NSString *hit = LBXStemForKey(key);
+                  if (hit) return hit;
+              }
+              return (allowContains && keys.count) ? LBXContainedStem(keys[0]) : nil;
+          }
+
           // The table or collection cell an image view sits in (a few levels up at most).
           static UIView *LBXRowCell(UIView *view) {
               UIView *candidate = view.superview;
-              for (int level = 0; candidate && level < 6; level++) {
+              for (int level = 0; candidate && level < 8; level++) {
                   if ([candidate isKindOfClass:[UITableViewCell class]] ||
                       [candidate isKindOfClass:[UICollectionViewCell class]]) {
                       return candidate;
                   }
+                  if ([candidate isKindOfClass:[UIScrollView class]]) break;
                   candidate = candidate.superview;
               }
               return nil;
@@ -700,6 +739,20 @@ jobs:
                   if ([sub isKindOfClass:[UILabel class]] && ((UILabel *)sub).text.length) [labels addObject:sub];
                   LBXCollectLabels(sub, labels, depth + 1);
               }
+          }
+
+          // For an icon that is not inside a table or collection cell: the closest container (a few levels up)
+          // that holds some text, so it can still be matched by that text.
+          static UIView *LBXLabelledAncestor(UIView *view) {
+              UIView *candidate = view.superview;
+              for (int level = 0; candidate && level < 4; level++) {
+                  if ([candidate isKindOfClass:[UIScrollView class]]) break;
+                  NSMutableArray *labels = [NSMutableArray array];
+                  LBXCollectLabels(candidate, labels, 0);
+                  if (labels.count) return candidate;
+                  candidate = candidate.superview;
+              }
+              return nil;
           }
 
           // The row's title: the text farthest to the left (a value like "On" sits to the right of it).
@@ -716,6 +769,35 @@ jobs:
                   }
               }
               return best.text;
+          }
+
+          // Names to try for a row, best first: its title, then the last part of its graphic-icon id
+          // ("com.apple.graphic-icon.airplane-mode" -> "airplanemode"), then its specifier id.
+          static NSArray *LBXRowKeys(UIView *cell, NSString *title) {
+              NSMutableArray *keys = [NSMutableArray array];
+              NSString *titleKey = LBXAlnum(title);
+              if (titleKey.length) [keys addObject:titleKey];
+              @try {
+                  if ([cell respondsToSelector:NSSelectorFromString(@"specifier")]) {
+                      id spec = [cell valueForKey:@"specifier"];
+                      id props = spec ? [spec valueForKey:@"properties"] : nil;
+                      if ([props isKindOfClass:[NSDictionary class]]) {
+                          NSDictionary *dict = (NSDictionary *)props;
+                          id icon = dict[@"iconUTTypeIdentifier"];
+                          if ([icon isKindOfClass:[NSString class]]) {
+                              NSString *iconKey = LBXAlnum([[(NSString *)icon componentsSeparatedByString:@"."] lastObject]);
+                              if (iconKey.length && ![keys containsObject:iconKey]) [keys addObject:iconKey];
+                          }
+                          id ident = dict[@"id"];
+                          if ([ident isKindOfClass:[NSString class]]) {
+                              NSString *idKey = LBXAlnum((NSString *)ident);
+                              if (idKey.length && ![keys containsObject:idKey]) [keys addObject:idKey];
+                          }
+                      }
+                  }
+              } @catch (NSException *exception) {
+              }
+              return keys;
           }
 
           // Settings rows (PSTableCell) carry a PSSpecifier; its id and property names say which row this is.
@@ -735,7 +817,7 @@ jobs:
                           NSString *shown;
                           if ([value isKindOfClass:[NSString class]]) {
                               NSString *text = (NSString *)value;
-                              shown = text.length > 40 ? [[text substringToIndex:40] stringByAppendingString:@"..."] : text;
+                              shown = text.length > 60 ? [[text substringToIndex:60] stringByAppendingString:@"..."] : text;
                           } else if ([value isKindOfClass:[NSNumber class]]) {
                               shown = [value description];
                           } else if ([value isKindOfClass:[UIImage class]]) {
@@ -767,7 +849,7 @@ jobs:
           }
 
           // Remembers what a row's icon looked like and what was done about it (goes into the report).
-          static void LBXRecordRow(UIImageView *view, UIView *cell, NSString *title, UIImage *image,
+          static void LBXRecordRow(UIImageView *view, UIView *cell, NSString *title, NSArray *keys, UIImage *image,
                                    NSString *stem, NSString *path, BOOL replaced) {
               LBXNote(@"row", @"settings", title, replaced ? path : nil);
               BOOL wantTree = NO;
@@ -786,8 +868,9 @@ jobs:
               } else {
                   result = @"no icon with this name in the theme";
               }
-              NSString *line = [NSString stringWithFormat:@"%@ | %@ | %@ | %.0fx%.0f@%.0fx | %@ in %@ | %@",
-                                title, result, desc, image.size.width, image.size.height, image.scale,
+              NSString *line = [NSString stringWithFormat:@"%@ | %@ | keys %@ | %@ | %.0fx%.0f@%.0fx | %@ in %@ | %@",
+                                title, result, [keys componentsJoinedByString:@","], desc,
+                                image.size.width, image.size.height, image.scale,
                                 NSStringFromClass([view class]), NSStringFromClass([cell class]), LBXSpecInfo(cell)];
               NSString *tree = nil;
               if (wantTree) {
@@ -799,6 +882,31 @@ jobs:
               @synchronized (gLock) {
                   [gRowLines addObject:line];
                   if (tree && gTreeLines.count < 3) [gTreeLines addObject:tree];
+                  gDirty = YES;
+              }
+          }
+
+          // An icon-sized image that is not inside a row, or whose row has no title: where it sits in the view tree.
+          static void LBXRecordOrphan(UIImageView *view, UIImage *image) {
+              NSMutableString *chain = [NSMutableString string];
+              UIView *node = view;
+              for (int i = 0; node && i < 9; i++) {
+                  [chain appendFormat:@"%@%@", i ? @" < " : @"", NSStringFromClass([node class])];
+                  node = node.superview;
+              }
+              NSString *key = [NSString stringWithFormat:@"%@|%.0fx%.0f", chain, image.size.width, image.size.height];
+              @synchronized (gLock) {
+                  if ([gOrphanKeys containsObject:key] || gOrphanLines.count >= 60) return;
+                  [gOrphanKeys addObject:key];
+              }
+              NSString *desc = [[image description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+              if (desc.length > 110) desc = [desc substringToIndex:110];
+              NSString *line = [NSString stringWithFormat:@"%@ | %@ | %.0fx%.0f | window frame %@", chain, desc,
+                                image.size.width, image.size.height,
+                                NSStringFromCGRect([view convertRect:view.bounds toView:nil])];
+              @synchronized (gLock) {
+                  [gOrphanLines addObject:line];
+                  gDirty = YES;
               }
           }
 
@@ -831,7 +939,7 @@ jobs:
           }
 
           // Called for every image an image view gets. Returns the theme's icon when the image view is the icon
-          // of a row whose title matches an icon in the theme, otherwise nil.
+          // of a row whose names match an icon in the theme, otherwise nil.
           static UIImage *LBXThemedRowImage(UIImageView *view, UIImage *image) {
               if (!gRowTheming || !image || tBusy) return nil;
               UIImage *result = nil;
@@ -839,16 +947,25 @@ jobs:
               @try {
                   CGSize size = image.size;
                   CGFloat longest = MAX(size.width, size.height);
-                  UIView *cell = (longest >= 16 && longest <= 64) ? LBXRowCell(view) : nil;
-                  if (cell) {
-                      CGRect frame = [view convertRect:view.bounds toView:cell];
-                      BOOL leading = frame.size.width <= 0 || frame.origin.x < cell.bounds.size.width * 0.35;
-                      NSString *title = leading ? LBXRowTitle(cell) : nil;
-                      if (title.length) {
-                          NSString *stem = LBXMatchStem(title);
-                          NSString *path = stem ? LBXImagePath(@"", stem, LBXScreenScale(), LBXIsPad()) : nil;
-                          if (path) result = LBXFittedImage(path, image);
-                          LBXRecordRow(view, cell, title, image, stem, path, result != nil);
+                  if (longest >= 16 && longest <= 64) {
+                      UIView *cell = LBXRowCell(view);
+                      BOOL realCell = (cell != nil);
+                      if (!cell) cell = LBXLabelledAncestor(view);
+                      if (!cell) {
+                          LBXRecordOrphan(view, image);
+                      } else {
+                          CGRect frame = [view convertRect:view.bounds toView:cell];
+                          BOOL leading = frame.size.width <= 0 || frame.origin.x < cell.bounds.size.width * 0.35;
+                          NSString *title = leading ? LBXRowTitle(cell) : nil;
+                          if (title.length) {
+                              NSArray *keys = LBXRowKeys(cell, title);
+                              NSString *stem = LBXMatchStem(keys, realCell);
+                              NSString *path = stem ? LBXImagePath(@"", stem, LBXScreenScale(), LBXIsPad()) : nil;
+                              if (path) result = LBXFittedImage(path, image);
+                              LBXRecordRow(view, cell, title, keys, image, stem, path, result != nil);
+                          } else if (leading) {
+                              LBXRecordOrphan(view, image);
+                          }
                       }
                   }
               } @catch (NSException *exception) {
@@ -870,6 +987,79 @@ jobs:
               for (UIView *sub in view.subviews) LBXSweepView(sub, depth + 1, budget);
           }
 
+          // Counts view classes, lists the tables and collections on screen and the icon-sized views (is the icon
+          // an image view with an image, or something drawn some other way?).
+          static void LBXStatsView(UIView *view, int depth, int *budget, NSMutableDictionary *classes,
+                                   NSMutableArray *lists, NSMutableDictionary *icons) {
+              if (!view || depth > 40 || *budget <= 0) return;
+              (*budget)--;
+              NSString *name = NSStringFromClass([view class]);
+              classes[name] = @([classes[name] integerValue] + 1);
+              BOOL isTable = [view isKindOfClass:[UITableView class]];
+              BOOL isCollection = [view isKindOfClass:[UICollectionView class]];
+              if ((isTable || isCollection) && lists.count < 8) {
+                  NSArray *cells = nil;
+                  if (isTable) {
+                      cells = [(UITableView *)view visibleCells];
+                  } else {
+                      cells = [(UICollectionView *)view visibleCells];
+                  }
+                  NSMutableArray *kinds = [NSMutableArray array];
+                  for (UIView *cell in cells) {
+                      NSString *kind = NSStringFromClass([cell class]);
+                      if (![kinds containsObject:kind] && kinds.count < 4) [kinds addObject:kind];
+                  }
+                  [lists addObject:[NSString stringWithFormat:@"%@ %@ visible cells=%lu (%@)", name,
+                                    NSStringFromCGRect([view convertRect:view.bounds toView:nil]),
+                                    (unsigned long)cells.count, [kinds componentsJoinedByString:@", "]]];
+              }
+              CGSize size = view.bounds.size;
+              if (size.width >= 24 && size.width <= 40 && fabs(size.width - size.height) < 1.5) {
+                  NSString *how;
+                  if ([view isKindOfClass:[UIImageView class]]) {
+                      how = ((UIImageView *)view).image ? @"image set" : @"no image";
+                  } else {
+                      how = view.layer.contents ? @"layer contents" : @"plain";
+                  }
+                  NSString *key = [NSString stringWithFormat:@"%@ (%@)", name, how];
+                  icons[key] = @([icons[key] integerValue] + 1);
+              }
+              for (UIView *sub in view.subviews) LBXStatsView(sub, depth + 1, budget, classes, lists, icons);
+          }
+
+          static void LBXUpdateStats(NSArray *windows) {
+              NSMutableDictionary *classes = [NSMutableDictionary dictionary];
+              NSMutableDictionary *icons = [NSMutableDictionary dictionary];
+              NSMutableArray *lists = [NSMutableArray array];
+              int budget = 8000;
+              for (UIWindow *window in windows) LBXStatsView(window, 0, &budget, classes, lists, icons);
+
+              NSArray *names = [classes keysSortedByValueUsingComparator:^NSComparisonResult(id a, id b) {
+                  return [b compare:a];
+              }];
+              NSMutableArray *top = [NSMutableArray array];
+              for (NSString *name in names) {
+                  if (top.count >= 30) break;
+                  [top addObject:[NSString stringWithFormat:@"%@=%@", name, classes[name]]];
+              }
+              NSMutableArray *iconParts = [NSMutableArray array];
+              for (NSString *key in [icons.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                  [iconParts addObject:[NSString stringWithFormat:@"%@ x%@", key, icons[key]]];
+              }
+              NSString *text = [NSString stringWithFormat:@"windows: %lu\nlists: %@\nicon-sized views (24-40pt square): %@\nclasses: %@\n",
+                                (unsigned long)windows.count,
+                                lists.count ? [lists componentsJoinedByString:@" | "] : @"none",
+                                iconParts.count ? [iconParts componentsJoinedByString:@", "] : @"none",
+                                [top componentsJoinedByString:@", "]];
+              @synchronized (gLock) {
+                  if (![gStatsTexts containsObject:text]) {
+                      [gStatsTexts addObject:text];
+                      if (gStatsTexts.count > 4) [gStatsTexts removeObjectAtIndex:0];
+                      gDirty = YES;
+                  }
+              }
+          }
+
           // Goes over everything on screen once (main thread): catches icons that were set before their image
           // view was inside a row, and fills the report.
           static void LBXSweepAll(void) {
@@ -888,6 +1078,7 @@ jobs:
                   }
                   int budget = 8000;
                   for (UIWindow *window in windows) LBXSweepView(window, 0, &budget);
+                  LBXUpdateStats(windows);
               } @catch (NSException *exception) {
               }
           }
@@ -918,13 +1109,15 @@ jobs:
                   [report appendString:@"\nNOT THEMED (Settings related)\n"];
                   for (NSString *line in gMissLines) [report appendFormat:@"%@\n", line];
                   if (gRowTheming) {
-                      [report appendString:@"\nICON ROWS (title | result | image | size | view in cell | specifier)\n"];
+                      [report appendFormat:@"\nsweeps so far: %d\n", gSweepCount];
+                      [report appendString:@"\nICON ROWS (title | result | names tried | image | size | view in cell | specifier)\n"];
                       for (NSString *line in gRowLines) [report appendFormat:@"%@\n", line];
+                      [report appendString:@"\nOTHER SMALL IMAGES (not inside a row, or no title found)\n"];
+                      for (NSString *line in gOrphanLines) [report appendFormat:@"%@\n", line];
+                      [report appendString:@"\nVIEW STATS (distinct snapshots)\n"];
+                      for (NSString *text in gStatsTexts) [report appendFormat:@"%@\n", text];
                       [report appendString:@"\nCELL TREES (first rows)\n"];
                       for (NSString *tree in gTreeLines) [report appendFormat:@"%@\n", tree];
-                      [report appendString:@"\nTHEME SETTINGS FILES\n"];
-                      NSArray *names = [gPrefsIndex.allKeys sortedArrayUsingSelector:@selector(compare:)];
-                      [report appendFormat:@"%@\n", [names componentsJoinedByString:@", "]];
                   }
               }
               return report;
@@ -941,16 +1134,27 @@ jobs:
               }
           }
 
+          // Sweeps the screen every few seconds for the first half hour (main thread) and writes the report soon
+          // after something new was learned.
           static void LBXScheduleReports(void) {
-              for (NSNumber *delay in @[@1, @2, @4, @8, @15, @30, @60, @120, @240, @480]) {
-                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                                 dispatch_get_main_queue(), ^{
-                      LBXSweepAll();
+              gSweepTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+              dispatch_source_set_timer(gSweepTimer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                                        3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+              dispatch_source_set_event_handler(gSweepTimer, ^{
+                  gSweepCount++;
+                  LBXSweepAll();
+                  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                  BOOL early = (gSweepCount == 2 || gSweepCount == 6);
+                  if ((gDirty && now - gLastPersist > 4.0) || early) {
+                      gDirty = NO;
+                      gLastPersist = now;
                       dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                           LBXPersistReport();
                       });
-                  });
-              }
+                  }
+                  if (gSweepCount >= 600) dispatch_source_cancel(gSweepTimer);
+              });
+              dispatch_resume(gSweepTimer);
           }
 
           #pragma mark - Hooks
@@ -1072,6 +1276,9 @@ jobs:
                           gRowLines = [NSMutableArray array];
                           gRowTitles = [NSMutableSet set];
                           gTreeLines = [NSMutableArray array];
+                          gOrphanLines = [NSMutableArray array];
+                          gOrphanKeys = [NSMutableSet set];
+                          gStatsTexts = [NSMutableArray array];
                           LBXBuildStemTable();
                           LBXLog(@"row icons: on, %lu icon names in the theme's Settings folders", (unsigned long)gStemByKey.count);
                       }
@@ -1087,7 +1294,7 @@ jobs:
           }
           LBX_EOF
           cat > lbx/README.md <<'LBX_EOF'
-          # LumenBoard Resources (prototype 0.3.0)
+          # LumenBoard Resources (prototype 0.3.1)
 
           Adds the two non-icon theme folders that LumenBoard does not read:
 
@@ -1100,6 +1307,9 @@ jobs:
           icon-sized image in each row by matching the row title ("Wi-Fi") with the icon file names found in the
           theme's Settings folders. `report-Preferences.txt` lists every row it saw (title, what its image was, whether
           it matched) and every icon file name of the theme, which is what the next version will be built from.
+          0.3.1: rows are also matched by the last part of their `iconUTTypeIdentifier` and by their specifier id, the
+          alias list follows the theme's real file names, and the report (kept up to date every few seconds) also
+          lists icon-sized images that are not inside a row and which view classes make up the screen.
           Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
           called "Battery") can get that icon too.
 
