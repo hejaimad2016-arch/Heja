@@ -36,7 +36,7 @@ jobs:
           cat > lbx/control <<'LBX_EOF'
           Package: com.lumenext.resources
           Name: LumenBoard Resources (prototype)
-          Version: 0.3.6
+          Version: 0.3.7
           Architecture: iphoneos-arm64
           Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
           Maintainer: lumenext
@@ -61,7 +61,7 @@ jobs:
           </plist>
           LBX_EOF
           cat > lbx/Tweak.x <<'LBX_EOF'
-          // LumenBoard Resources Extension 0.3.6 (prototype, built on GitHub but not tested by its author)
+          // LumenBoard Resources Extension 0.3.7 (prototype, built on GitHub but not tested by its author)
           //
           // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
           //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
@@ -115,12 +115,20 @@ jobs:
           // Config.plist and IconMap.plist (what is mapped for Calendar, Clock, YouTube and for apps that do get
           // themed) and the folders of the themes LumenBoard has enabled (Info.plist, IconBundles, Bundles, files
           // with calendar/clock/timer/youtube/springboard in the name). Nothing about icons is changed.
+          //
+          // 0.3.7: the survey showed that LumenBoard keeps the Clock icon stock on purpose (a live icon), that its
+          // Calendar icon is composed but not shown, and that YouTube is set to stock in LumenBoard's own overrides.
+          // To find out how SpringBoard draws Clock and Calendar, SpringBoard now notes what it asks for (names
+          // only, nothing is replaced) for about a minute and a half after every respring and writes
+          // survey-springboard.txt: the lookups that mention clock/calendar/dial/hand/date, which of them a theme
+          // has a file for in Bundles/*springboard*, and the classes and methods that draw those two icons. Theme
+          // files made only for the iPhone (name@2x~iphone.png) are also tried on the iPad, last of all.
 
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
 
-          #define LBX_VERSION @"0.3.6"
+          #define LBX_VERSION @"0.3.7"
           #define LBX_ROOT    @"/var/jb"
           #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
           #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
@@ -155,6 +163,7 @@ jobs:
           static BOOL gBooting = YES;
           static BOOL gActive = NO;
           static BOOL gTrace = NO;
+          static BOOL gWatch = NO;            // SpringBoard only: note (not replace) what is asked for in the first minutes
           static BOOL gSettings = NO;         // running inside the Settings app
           static int gHits = 0;
           static int gMisses = 0;
@@ -343,6 +352,12 @@ jobs:
                       [names addObject:[[NSString stringWithFormat:@"%@%@~ipad.%@", base, suffix, ext] lowercaseString]];
                   }
                   [names addObject:[[NSString stringWithFormat:@"%@%@.%@", base, suffix, ext] lowercaseString]];
+              }
+              if (pad) {
+                  // themes made for the iPhone only (ClockIconBackgroundSquare@2x~iPhone.png), tried last of all
+                  for (NSString *suffix in suffixes) {
+                      [names addObject:[[NSString stringWithFormat:@"%@%@~iphone.%@", base, suffix, ext] lowercaseString]];
+                  }
               }
               return names;
           }
@@ -683,7 +698,9 @@ jobs:
 
           // Bundles/<bundle id>/<file> for NSBundle resource lookups (image files only).
           static NSString *LBXThemedBundlePath(NSBundle *bundle, NSString *name, NSString *ext, NSString *subdir) {
-              if (!gActive || !gBundleIndex.count || !name.length || tBusy) return nil;
+              BOOL watching = gWatch && !gActive;
+              if (!name.length || tBusy) return nil;
+              if (!watching && (!gActive || !gBundleIndex.count)) return nil;
               NSString *fileExt = (ext.length ? ext : name.pathExtension).lowercaseString;
               if (!LBXIsImageExt(fileExt)) return nil;
 
@@ -691,13 +708,15 @@ jobs:
               tBusy = YES;
               @try {
                   NSString *bundleID = bundle.bundleIdentifier.lowercaseString;
-                  NSDictionary *index = bundleID.length ? gBundleIndex[bundleID] : nil;
-                  if (index) {
+                  NSDictionary *index = (bundleID.length && gActive) ? gBundleIndex[bundleID] : nil;
+                  if (index || (watching && bundleID.length)) {
                       NSString *stem = ext.length ? name : [name stringByDeletingPathExtension];
                       if (subdir.length) stem = [subdir stringByAppendingPathComponent:stem];
-                      int wanted = 0;
-                      NSString *base = LBXBaseName(stem, &wanted);
-                      result = LBXLookup(index, LBXCandidates(base, fileExt, wanted ? wanted : LBXScreenScale(), LBXIsPad()));
+                      if (index) {
+                          int wanted = 0;
+                          NSString *base = LBXBaseName(stem, &wanted);
+                          result = LBXLookup(index, LBXCandidates(base, fileExt, wanted ? wanted : LBXScreenScale(), LBXIsPad()));
+                      }
                       LBXNote(@"path", bundleID, [stem stringByAppendingPathExtension:fileExt], result);
                   }
               } @catch (NSException *exception) {
@@ -790,12 +809,12 @@ jobs:
           }
 
           static UIImage *LBXThemedImage(NSBundle *bundle, NSString *name, UITraitCollection *traits) {
-              if ((!gActive && !gTrace) || !name.length || tBusy) return nil;
+              if ((!gActive && !gTrace && !gWatch) || !name.length || tBusy) return nil;
               NSBundle *source = bundle ?: [NSBundle mainBundle];
               NSString *bundleID = source.bundleIdentifier.lowercaseString ?: @"";
               BOOL relevant = gBundleIndex[bundleID] != nil || gSettings ||
                               (gUIIndex.count && [bundleID hasPrefix:@"com.apple."]);
-              if (!relevant && !gTrace) return nil;
+              if (!relevant && !gTrace && !gWatch) return nil;
 
               UIImage *image = nil;
               tBusy = YES;
@@ -1724,6 +1743,140 @@ jobs:
               }
           }
 
+          #pragma mark - Survey of what SpringBoard asks for and how Clock and Calendar are drawn
+
+          // Written about 45 and 100 seconds after SpringBoard starts. Read-only.
+          static void LBXWriteSpringBoardSurvey(void) {
+              @try {
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSMutableString *out = [NSMutableString stringWithFormat:@"LumenBoard Resources %@ SpringBoard survey (read-only, nothing is replaced)\n", LBX_VERSION];
+                  NSArray *needles = @[@"clock", @"calendar", @"dial", @"hand", @"mobilecal", @"mobiletimer", @"date"];
+
+                  NSArray *seen = nil;
+                  NSDictionary *counts = nil;
+                  @synchronized (gLock) {
+                      seen = [[gSeen allObjects] sortedArrayUsingSelector:@selector(compare:)];
+                      counts = [gBundleCounts copy];
+                  }
+                  [out appendFormat:@"\nDistinct lookups noted so far: %lu (watching: %@)\n", (unsigned long)seen.count, gWatch ? @"yes" : @"finished"];
+                  NSArray *byCount = [counts keysSortedByValueUsingComparator:^NSComparisonResult(id a, id b) {
+                      return [b compare:a];
+                  }];
+                  NSMutableArray *top = [NSMutableArray array];
+                  for (NSString *bundleID in byCount) {
+                      if (top.count >= 25) break;
+                      [top addObject:[NSString stringWithFormat:@"%@=%@", bundleID, counts[bundleID]]];
+                  }
+                  [out appendFormat:@"bundles asked, most first: %@\n", [top componentsJoinedByString:@", "]];
+
+                  [out appendString:@"\nLOOKUPS that mention clock/calendar/dial/hand/date (kind|bundle|name)\n"];
+                  NSUInteger shown = 0;
+                  for (NSString *key in seen) {
+                      NSString *lower = key.lowercaseString;
+                      for (NSString *needle in needles) {
+                          if ([lower rangeOfString:needle].location != NSNotFound) {
+                              [out appendFormat:@"  %@\n", key];
+                              shown++;
+                              break;
+                          }
+                      }
+                      if (shown >= 250) break;
+                  }
+                  if (!shown) [out appendString:@"  (none)\n"];
+
+                  // files the enabled LumenBoard themes have for SpringBoard
+                  NSDictionary *config = [NSDictionary dictionaryWithContentsOfFile:LBX_ROOT @"/var/mobile/Library/LumenBoard/Config.plist"];
+                  id enabledValue = config[@"EnabledThemes"];
+                  NSArray *enabled = [enabledValue isKindOfClass:[NSArray class]] ? enabledValue : @[];
+                  NSMutableDictionary *files = [NSMutableDictionary dictionary];
+                  for (id themeName in enabled) {
+                      if (![themeName isKindOfClass:[NSString class]]) continue;
+                      NSString *bundlesDir = [[LBX_THEMES stringByAppendingPathComponent:themeName] stringByAppendingPathComponent:@"Bundles"];
+                      for (NSString *folder in [fm contentsOfDirectoryAtPath:bundlesDir error:nil]) {
+                          if ([folder.lowercaseString rangeOfString:@"springboard"].location == NSNotFound) continue;
+                          NSString *dir = [bundlesDir stringByAppendingPathComponent:folder];
+                          for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                              NSString *lower = file.lowercaseString;
+                              if (!files[lower]) files[lower] = [NSString stringWithFormat:@"%@/%@/%@", themeName, folder, file];
+                          }
+                      }
+                  }
+                  [out appendFormat:@"\nTHEME FILES in Bundles/*springboard* of the enabled themes (first theme wins): %lu\n", (unsigned long)files.count];
+                  shown = 0;
+                  for (NSString *lower in [files.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                      for (NSString *needle in needles) {
+                          if ([lower rangeOfString:needle].location != NSNotFound) {
+                              [out appendFormat:@"  %@ -> %@\n", lower, files[lower]];
+                              shown++;
+                              break;
+                          }
+                      }
+                      if (shown >= 80) break;
+                  }
+                  if (!shown) [out appendString:@"  (none with those words)\n"];
+
+                  // which lookups seen in SpringBoard a theme file would answer
+                  [out appendString:@"\nLOOKUPS in a SpringBoard bundle that an enabled theme has a file for (if the theme were listed)\n"];
+                  shown = 0;
+                  for (NSString *key in seen) {
+                      NSArray *parts = [key componentsSeparatedByString:@"|"];
+                      if (parts.count < 3) continue;
+                      NSString *bundleID = parts[1];
+                      if ([bundleID rangeOfString:@"springboard"].location == NSNotFound) continue;
+                      NSString *name = parts[2];
+                      NSString *ext = name.pathExtension.lowercaseString;
+                      NSString *stem = LBXIsImageExt(ext) ? [name stringByDeletingPathExtension] : name;
+                      if (!LBXIsImageExt(ext)) ext = @"png";
+                      int wanted = 0;
+                      NSString *base = LBXBaseName(stem, &wanted);
+                      for (NSString *candidate in LBXCandidates(base, ext, 2, YES)) {
+                          NSString *hit = files[candidate];
+                          if (hit) {
+                              [out appendFormat:@"  %@ / %@ -> %@\n", bundleID, name, hit];
+                              shown++;
+                              break;
+                          }
+                      }
+                      if (shown >= 80) break;
+                  }
+                  if (!shown) [out appendString:@"  (none)\n"];
+
+                  // classes that could draw the Clock and Calendar icons
+                  unsigned int count = 0;
+                  Class *classes = objc_copyClassList(&count);
+                  NSMutableArray *names = [NSMutableArray array];
+                  for (unsigned int i = 0; i < count; i++) {
+                      NSString *name = [NSString stringWithUTF8String:class_getName(classes[i])];
+                      if (!name) continue;
+                      BOOL clockOrCalendar = [name rangeOfString:@"Clock"].location != NSNotFound ||
+                                             [name rangeOfString:@"Calendar"].location != NSNotFound;
+                      if (!clockOrCalendar) continue;
+                      if ([name hasPrefix:@"SB"] || [name rangeOfString:@"Icon"].location != NSNotFound ||
+                          [name rangeOfString:@"SpringBoard"].location != NSNotFound) {
+                          [names addObject:name];
+                      }
+                  }
+                  free(classes);
+                  for (NSString *known in @[@"SBClockApplicationIcon", @"SBClockApplicationIconImageView",
+                                            @"SBCalendarApplicationIcon", @"SBCalendarApplicationIconImageView",
+                                            @"SBHClockApplicationIconImageView", @"SBHCalendarApplicationIconImageView"]) {
+                      if (NSClassFromString(known) && ![names containsObject:known]) [names addObject:known];
+                  }
+                  [names sortUsingSelector:@selector(compare:)];
+                  [out appendFormat:@"\nCLASSES with Clock or Calendar in the name (and SB, Icon or SpringBoard) (%lu):\n", (unsigned long)names.count];
+                  for (NSUInteger i = 0; i < names.count && i < 80; i++) [out appendFormat:@"  %@\n", names[i]];
+                  NSUInteger listed = 0;
+                  for (NSString *name in names) {
+                      BOOL drawsIcon = [name rangeOfString:@"Icon"].location != NSNotFound;
+                      if (!drawsIcon || listed >= 8) continue;
+                      LBXAppendAllMethods(out, NSClassFromString(name), name, NO, 45);
+                      listed++;
+                  }
+                  [out writeToFile:LBX_DIR @"/survey-springboard.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              } @catch (NSException *exception) {
+              }
+          }
+
           #pragma mark - Report (this is what to send back if icons don't change)
 
           static NSString *LBXBuildReport(void) {
@@ -1897,6 +2050,7 @@ jobs:
                       LBXLog(@"disabled: the file 'disable' exists, doing nothing");
                   } else {
                       gTrace = [fm fileExistsAtPath:LBX_TRACE];
+                      gWatch = isSpringBoard;
                       if (isSpringBoard && ![fm fileExistsAtPath:LBX_LIST]) {
                           [LBX_DEFAULT_LIST writeToFile:LBX_LIST atomically:YES encoding:NSUTF8StringEncoding error:nil];
                       }
@@ -1915,6 +2069,16 @@ jobs:
                           LBXLogLumenBoardFiles();
                           dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                               LBXWriteSurvey();
+                          });
+                          // look at what SpringBoard asks for while it draws the Home Screen, then stop looking
+                          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC),
+                                         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                              LBXWriteSpringBoardSurvey();
+                          });
+                          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_SEC),
+                                         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                              gWatch = NO;
+                              LBXWriteSpringBoardSurvey();
                           });
                       }
 
@@ -1950,7 +2114,7 @@ jobs:
                       gBooting = NO;
 
                       if (!isSpringBoard) LBXScheduleReports();
-                      if (gActive || gTrace) {
+                      if (gActive || gTrace || gWatch) {
                           %init;
                       }
                   }
@@ -1959,7 +2123,7 @@ jobs:
           }
           LBX_EOF
           cat > lbx/README.md <<'LBX_EOF'
-          # LumenBoard Resources (prototype 0.3.6)
+          # LumenBoard Resources (prototype 0.3.7)
 
           Adds the two non-icon theme folders that LumenBoard does not read:
 
@@ -1991,6 +2155,10 @@ jobs:
           line as shown in Settings, that keep their original icon.
           0.3.6: SpringBoard writes `survey.txt` next to themes.txt after every respring: a read-only look at LumenBoard's
           Config.plist and IconMap.plist and at the folders of the themes LumenBoard has enabled. It changes nothing.
+          0.3.7: for about a minute and a half after every respring SpringBoard notes (never replaces) which images it asks
+          for, and writes `survey-springboard.txt`: the lookups that mention clock/calendar, which of them an enabled theme
+          has a file for, and the classes and methods that draw the Clock and Calendar icons. Theme files made only for the
+          iPhone (`name@2x~iphone.png`) are tried on the iPad as a last resort.
           Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
           called "Battery") can get that icon too.
 
