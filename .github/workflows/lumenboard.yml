@@ -36,7 +36,7 @@ jobs:
           cat > lbx/control <<'LBX_EOF'
           Package: com.lumenext.resources
           Name: LumenBoard Resources (prototype)
-          Version: 0.3.4
+          Version: 0.3.6
           Architecture: iphoneos-arm64
           Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
           Maintainer: lumenext
@@ -61,7 +61,7 @@ jobs:
           </plist>
           LBX_EOF
           cat > lbx/Tweak.x <<'LBX_EOF'
-          // LumenBoard Resources Extension 0.3.4 (prototype, built on GitHub but not tested by its author)
+          // LumenBoard Resources Extension 0.3.6 (prototype, built on GitHub but not tested by its author)
           //
           // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
           //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
@@ -105,12 +105,22 @@ jobs:
           // that +_iconForTypeIdentifier:format:scale: does not exist). Back-button chevrons in SwiftUI navigation
           // bars are left alone (one had been replaced by an icon), and the report lists all methods of the
           // IconServices classes so the real source of the sidebar icons can be found.
+          //
+          // 0.3.5: the About row no longer borrows the theme's "icon-about" (it was a guess and looked wrong).
+          // When two themes spell an icon name differently (control-center / ControlCenter), the theme higher in
+          // the list now wins. A file called exclude.txt next to themes.txt lists rows (one name per line, as
+          // shown in Settings) that keep their original icon.
+          //
+          // 0.3.6: after every respring SpringBoard writes survey.txt next to themes.txt. It only reads: LumenBoard's
+          // Config.plist and IconMap.plist (what is mapped for Calendar, Clock, YouTube and for apps that do get
+          // themed) and the folders of the themes LumenBoard has enabled (Info.plist, IconBundles, Bundles, files
+          // with calendar/clock/timer/youtube/springboard in the name). Nothing about icons is changed.
 
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
 
-          #define LBX_VERSION @"0.3.4"
+          #define LBX_VERSION @"0.3.6"
           #define LBX_ROOT    @"/var/jb"
           #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
           #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
@@ -151,6 +161,8 @@ jobs:
           static __thread BOOL tBusy = NO;    // keeps our own lookups from re-entering the hooks
           static BOOL gRowTheming = NO;       // Settings only: row icons are swapped by looking at the row's title
           static NSDictionary *gStemByKey;    // letters+digits of an icon name -> file stem as written in the theme
+          static NSArray *gThemeRoots;        // the theme folders that were found, best (top of the list) first
+          static NSSet *gExcluded;            // letters+digits names of rows that keep their original icon
           static NSMutableArray *gRowLines;   // one line per icon-sized image seen inside a table or list row
           static NSMutableSet *gRowTitles;    // row titles that already have a line in gRowLines
           static NSMutableArray *gTreeLines;  // view trees of the first few rows
@@ -389,6 +401,7 @@ jobs:
               NSMutableDictionary *bundles = [NSMutableDictionary dictionary];
               NSMutableDictionary *ui = [NSMutableDictionary dictionary];
               NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
+              NSMutableArray *roots = [NSMutableArray array];
 
               for (NSString *name in themeNames) {
                   NSString *root = LBXResolveTheme(name);
@@ -396,6 +409,7 @@ jobs:
                       LBXLog(@"theme '%@': not found in %@", name, LBX_THEMES);
                       continue;
                   }
+                  [roots addObject:root];
                   NSArray *top = [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)];
                   LBXLog(@"theme '%@' contains: %@", root.lastPathComponent, LBXSample(top, 20));
 
@@ -427,6 +441,7 @@ jobs:
               gBundleIndex = bundles;
               gUIIndex = ui;
               gPrefsIndex = prefs;
+              gThemeRoots = roots;
               LBXLog(@"index: %lu bundle ids, %lu UIImages files, %lu Settings file names",
                      (unsigned long)bundles.count, (unsigned long)ui.count, (unsigned long)prefs.count);
           }
@@ -497,6 +512,161 @@ jobs:
                   }
               }
               if (!found) LBXLog(@"no LumenBoard folders or plists found in the usual places");
+          }
+
+          #pragma mark - Survey of LumenBoard's files and its enabled themes (SpringBoard, read-only)
+
+          // A short description of a property list value: strings and numbers as they are, containers by size and
+          // (to the given depth) contents.
+          static NSString *LBXPlistSummary(id value, int depth) {
+              if ([value isKindOfClass:[NSString class]]) {
+                  NSString *text = (NSString *)value;
+                  return text.length > 120 ? [[text substringToIndex:120] stringByAppendingString:@"..."] : text;
+              }
+              if ([value isKindOfClass:[NSNumber class]]) return [value description];
+              if ([value isKindOfClass:[NSData class]]) {
+                  return [NSString stringWithFormat:@"data(%lu bytes)", (unsigned long)[(NSData *)value length]];
+              }
+              if ([value isKindOfClass:[NSDate class]]) return @"date";
+              if ([value isKindOfClass:[NSArray class]]) {
+                  NSArray *array = (NSArray *)value;
+                  NSMutableArray *parts = [NSMutableArray array];
+                  for (NSUInteger i = 0; i < array.count && i < 8; i++) {
+                      [parts addObject:depth > 0 ? LBXPlistSummary(array[i], depth - 1) : NSStringFromClass([array[i] class])];
+                  }
+                  return [NSString stringWithFormat:@"array(%lu)[%@]", (unsigned long)array.count,
+                          [parts componentsJoinedByString:@" | "]];
+              }
+              if ([value isKindOfClass:[NSDictionary class]]) {
+                  NSDictionary *dict = (NSDictionary *)value;
+                  NSMutableArray *parts = [NSMutableArray array];
+                  for (id key in [dict.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                      if (parts.count >= 14) break;
+                      if (depth > 0) {
+                          [parts addObject:[NSString stringWithFormat:@"%@=%@", key, LBXPlistSummary(dict[key], depth - 1)]];
+                      } else {
+                          [parts addObject:[NSString stringWithFormat:@"%@", key]];
+                      }
+                  }
+                  return [NSString stringWithFormat:@"dict(%lu){%@}", (unsigned long)dict.count,
+                          [parts componentsJoinedByString:@"; "]];
+              }
+              return NSStringFromClass([value class]);
+          }
+
+          // Dictionary entries whose key contains one of the (lowercase) needles.
+          static void LBXAppendKeyMatches(NSMutableString *out, NSDictionary *dict, NSArray *needles, NSUInteger limit) {
+              NSUInteger shown = 0;
+              for (id key in [dict.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                  NSString *lower = [[NSString stringWithFormat:@"%@", key] lowercaseString];
+                  for (NSString *needle in needles) {
+                      if ([lower rangeOfString:needle].location != NSNotFound) {
+                          [out appendFormat:@"  %@ = %@\n", key, LBXPlistSummary(dict[key], 3)];
+                          shown++;
+                          break;
+                      }
+                  }
+                  if (shown >= limit) break;
+              }
+              if (!shown) [out appendString:@"  (none)\n"];
+          }
+
+          // Files and folders below `root` (a few levels deep) whose name contains one of the (lowercase) needles.
+          static void LBXFindFiles(NSString *root, NSString *relative, int depth, NSArray *needles, NSMutableArray *found) {
+              if (depth > 3 || found.count >= 40) return;
+              NSFileManager *fm = [NSFileManager defaultManager];
+              NSString *dir = relative.length ? [root stringByAppendingPathComponent:relative] : root;
+              for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                  NSString *rel = relative.length ? [relative stringByAppendingPathComponent:item] : item;
+                  NSString *lower = item.lowercaseString;
+                  for (NSString *needle in needles) {
+                      if ([lower rangeOfString:needle].location != NSNotFound) {
+                          [found addObject:rel];
+                          break;
+                      }
+                  }
+                  if (found.count >= 40) return;
+                  if (LBXIsDir([root stringByAppendingPathComponent:rel])) {
+                      LBXFindFiles(root, rel, depth + 1, needles, found);
+                  }
+              }
+          }
+
+          // Writes survey.txt: what LumenBoard has on record for the apps that are not themed, and what the themes
+          // it has enabled contain. Read-only.
+          static void LBXWriteSurvey(void) {
+              @try {
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSString *lumenDir = LBX_ROOT @"/var/mobile/Library/LumenBoard";
+                  NSMutableString *out = [NSMutableString stringWithFormat:@"LumenBoard Resources %@ survey (read-only, nothing is changed)\n", LBX_VERSION];
+
+                  NSDictionary *config = [NSDictionary dictionaryWithContentsOfFile:[lumenDir stringByAppendingPathComponent:@"Config.plist"]];
+                  NSDictionary *map = [NSDictionary dictionaryWithContentsOfFile:[lumenDir stringByAppendingPathComponent:@"IconMap.plist"]];
+
+                  [out appendString:@"\nCONFIG.PLIST\n"];
+                  if (!config) [out appendString:@"  (could not be read)\n"];
+                  for (id key in [config.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                      [out appendFormat:@"  %@ = %@\n", key, LBXPlistSummary(config[key], 3)];
+                  }
+
+                  id iconsValue = map[@"Icons"];
+                  NSDictionary *icons = [iconsValue isKindOfClass:[NSDictionary class]] ? iconsValue : nil;
+                  [out appendString:@"\nICONMAP.PLIST (everything except the Icons dictionary)\n"];
+                  if (!map) [out appendString:@"  (could not be read)\n"];
+                  for (id key in [map.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                      if ([key isEqual:@"Icons"]) continue;
+                      [out appendFormat:@"  %@ = %@\n", key, LBXPlistSummary(map[key], 3)];
+                  }
+                  [out appendFormat:@"\nICONMAP Icons: %lu entries\n", (unsigned long)icons.count];
+                  [out appendString:@"entries for the apps that do not get the theme icon (calendar, clock, timer, youtube):\n"];
+                  LBXAppendKeyMatches(out, icons, @[@"calendar", @"mobilecal", @"clock", @"timer", @"youtube"], 30);
+                  [out appendString:@"entries for apps that do get it, to compare (mail, notes, health):\n"];
+                  LBXAppendKeyMatches(out, icons, @[@"mobilemail", @"mobilenotes", @"health"], 10);
+                  [out appendString:@"first entries in order:\n"];
+                  NSArray *sorted = [icons.allKeys sortedArrayUsingSelector:@selector(compare:)];
+                  for (NSUInteger i = 0; i < sorted.count && i < 4; i++) {
+                      [out appendFormat:@"  %@ = %@\n", sorted[i], LBXPlistSummary(icons[sorted[i]], 3)];
+                  }
+
+                  NSArray *themeDirs = [[fm contentsOfDirectoryAtPath:LBX_THEMES error:nil] sortedArrayUsingSelector:@selector(compare:)];
+                  [out appendFormat:@"\nTHEME FOLDERS in %@ (%lu): %@\n", LBX_THEMES, (unsigned long)themeDirs.count, LBXSample(themeDirs, 40)];
+
+                  id enabledValue = config[@"EnabledThemes"];
+                  NSArray *enabled = [enabledValue isKindOfClass:[NSArray class]] ? enabledValue : @[];
+                  for (id name in enabled) {
+                      if (![name isKindOfClass:[NSString class]]) continue;
+                      NSString *root = [LBX_THEMES stringByAppendingPathComponent:name];
+                      [out appendFormat:@"\nENABLED THEME %@\n", name];
+                      if (!LBXIsDir(root)) {
+                          [out appendString:@"  folder not found\n"];
+                          continue;
+                      }
+                      NSArray *top = [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)];
+                      [out appendFormat:@"  top level (%lu): %@\n", (unsigned long)top.count, LBXSample(top, 30)];
+
+                      NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[root stringByAppendingPathComponent:@"Info.plist"]];
+                      if (info) {
+                          [out appendFormat:@"  Info.plist (%lu keys):\n", (unsigned long)info.count];
+                          NSUInteger shown = 0;
+                          for (id key in [info.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                              if (shown++ >= 40) break;
+                              [out appendFormat:@"    %@ = %@\n", key, LBXPlistSummary(info[key], 1)];
+                          }
+                      }
+                      for (NSString *folder in @[@"IconBundles", @"Bundles", @"UIImages"]) {
+                          NSString *dir = [root stringByAppendingPathComponent:folder];
+                          if (!LBXIsDir(dir)) continue;
+                          NSArray *items = [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+                          [out appendFormat:@"  %@: %lu items, e.g. %@\n", folder, (unsigned long)items.count, LBXSample(items, 12)];
+                      }
+                      NSMutableArray *found = [NSMutableArray array];
+                      LBXFindFiles(root, @"", 0, @[@"calendar", @"mobilecal", @"clock", @"timer", @"youtube", @"springboard"], found);
+                      [out appendFormat:@"  names with calendar/clock/timer/youtube/springboard in them (%lu): %@\n",
+                       (unsigned long)found.count, [found componentsJoinedByString:@", "]];
+                  }
+                  [out writeToFile:LBX_DIR @"/survey.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              } @catch (NSException *exception) {
+              }
           }
 
           #pragma mark - Lookups
@@ -662,6 +832,21 @@ jobs:
               return out;
           }
 
+          // Rows listed in exclude.txt (one name per line, as shown in Settings) keep their original icon.
+          static void LBXReadExclusions(void) {
+              NSString *text = [NSString stringWithContentsOfFile:LBX_DIR @"/exclude.txt" encoding:NSUTF8StringEncoding error:nil];
+              NSMutableSet *set = [NSMutableSet set];
+              for (NSString *line in LBXParseList(text ? text : @"")) {
+                  NSString *key = LBXAlnum(line);
+                  if (key.length) [set addObject:key];
+              }
+              gExcluded = set;
+          }
+
+          static BOOL LBXIsExcluded(NSString *key) {
+              return key.length > 0 && [gExcluded containsObject:key];
+          }
+
           // "com.apple.graphic-icon.display-and-brightness" -> "displaybrightness" (same shape as a title's key).
           static NSString *LBXIconNameKey(NSString *identifier) {
               NSString *last = [[identifier componentsSeparatedByString:@"."] lastObject];
@@ -669,15 +854,30 @@ jobs:
               return LBXAlnum(last);
           }
 
-          // Every icon name in the theme's Settings folders, once: "wifi@3x.png" -> "wifi".
+          // Which listed theme a file belongs to (0 = the top of the list), or NSNotFound.
+          static NSUInteger LBXThemeRank(NSString *path) {
+              for (NSUInteger i = 0; i < gThemeRoots.count; i++) {
+                  if ([path hasPrefix:[gThemeRoots[i] stringByAppendingString:@"/"]]) return i;
+              }
+              return NSNotFound;
+          }
+
+          // Every icon name in the theme's Settings folders, once: "wifi@3x.png" -> "wifi". When two spellings
+          // of the same name exist ("control-center", "ControlCenter"), the one from the better theme is kept.
           static void LBXBuildStemTable(void) {
               NSMutableDictionary *table = [NSMutableDictionary dictionary];
+              NSMutableDictionary *rankByKey = [NSMutableDictionary dictionary];
               for (NSString *fileName in gPrefsIndex) {
                   if (!LBXIsImageExt(fileName.pathExtension)) continue;
                   NSString *stem = LBXBaseName([fileName stringByDeletingPathExtension], NULL);
                   if (!stem.length || [stem rangeOfString:@"@"].location != NSNotFound) continue;
                   NSString *key = LBXAlnum(stem);
-                  if (key.length && !table[key]) table[key] = stem;
+                  if (!key.length) continue;
+                  NSUInteger rank = LBXThemeRank(gPrefsIndex[fileName]);
+                  if (!table[key] || rank < [rankByKey[key] unsignedIntegerValue]) {
+                      table[key] = stem;
+                      rankByKey[key] = @(rank);
+                  }
               }
               gStemByKey = table;
           }
@@ -713,7 +913,6 @@ jobs:
                       @"exposurenotifications": @[@"exposurenotification"],
                       @"tv":                    @[@"tvapp"],
                       @"videos":                @[@"video"],
-                      @"about":                 @[@"iconabout"],
                       @"findmyiphone":          @[@"findmy", @"fmip"],
                       @"applemusic":            @[@"mediaapplemusic", @"music"]
                   };
@@ -752,6 +951,9 @@ jobs:
 
           // The theme's icon stem for a row, from its names (best first), or nil.
           static NSString *LBXMatchStem(NSArray *keys, BOOL allowContains) {
+              for (NSString *key in keys) {
+                  if (LBXIsExcluded(key)) return nil;
+              }
               for (NSString *key in keys) {
                   if (key.length < 2) continue;
                   NSString *hit = LBXStemForKey(key);
@@ -1053,7 +1255,8 @@ jobs:
               UIImage *result = nil;
               tBusy = YES;
               @try {
-                  NSString *stem = LBXStemForKey(LBXIconNameKey(identifier));
+                  NSString *iconKey = LBXIconNameKey(identifier);
+                  NSString *stem = LBXIsExcluded(iconKey) ? nil : LBXStemForKey(iconKey);
                   NSString *path = stem ? LBXImagePath(@"", stem, LBXScreenScale(), LBXIsPad()) : nil;
                   if (path) result = LBXFittedImage(path, original);
                   NSString *what = result ? [NSString stringWithFormat:@"themed with %@", path.lastPathComponent]
@@ -1697,12 +1900,23 @@ jobs:
                       if (isSpringBoard && ![fm fileExistsAtPath:LBX_LIST]) {
                           [LBX_DEFAULT_LIST writeToFile:LBX_LIST atomically:YES encoding:NSUTF8StringEncoding error:nil];
                       }
+                      if (isSpringBoard && ![fm fileExistsAtPath:LBX_DIR @"/exclude.txt"]) {
+                          NSString *starter = @"# Rows that keep their original icon even when a theme has one for them.\n"
+                                               @"# One name per line, as shown in Settings (capitals and punctuation do not matter). Example:\n"
+                                               @"# About\n";
+                          [starter writeToFile:LBX_DIR @"/exclude.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                      }
 
                       NSArray *names = LBXReadList();
                       LBXLog(@"%@ start in %@: %lu themes listed%@", LBX_VERSION, gProc, (unsigned long)names.count,
                              gTrace ? @", trace on" : @"");
                       LBXBuildIndex(names);
-                      if (isSpringBoard) LBXLogLumenBoardFiles();
+                      if (isSpringBoard) {
+                          LBXLogLumenBoardFiles();
+                          dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                              LBXWriteSurvey();
+                          });
+                      }
 
                       // SpringBoard has no use for a pack that only holds Settings files, so it stays untouched then.
                       BOOL settingsOnly = YES;
@@ -1726,7 +1940,9 @@ jobs:
                           gIconIDs = [NSMutableSet set];
                           gIconLines = [NSMutableArray array];
                           gSwiftTexts = [NSMutableArray array];
+                          LBXReadExclusions();
                           LBXBuildStemTable();
+                          LBXLog(@"row names kept stock (exclude.txt): %lu", (unsigned long)gExcluded.count);
                           LBXInstallIconHook();
                           LBXLog(@"icon hook: %@", gIconHookStatus);
                           LBXLog(@"row icons: on, %lu icon names in the theme's Settings folders", (unsigned long)gStemByKey.count);
@@ -1743,7 +1959,7 @@ jobs:
           }
           LBX_EOF
           cat > lbx/README.md <<'LBX_EOF'
-          # LumenBoard Resources (prototype 0.3.4)
+          # LumenBoard Resources (prototype 0.3.6)
 
           Adds the two non-icon theme folders that LumenBoard does not read:
 
@@ -1770,6 +1986,11 @@ jobs:
           that shape) and their icon layer is replaced. A guarded hook covers `+[UIImage ps_synchronousIconWithTypeIdentifier:]`.
           Back-button chevrons are left alone. The report lists the IconServices methods that exist, to find the real
           source of the sidebar icons.
+          0.3.5: About no longer borrows the theme's "icon-about". When two themes spell an icon name differently the theme
+          higher in themes.txt wins. `exclude.txt` (next to themes.txt, created on first start) lists rows, one name per
+          line as shown in Settings, that keep their original icon.
+          0.3.6: SpringBoard writes `survey.txt` next to themes.txt after every respring: a read-only look at LumenBoard's
+          Config.plist and IconMap.plist and at the folders of the themes LumenBoard has enabled. It changes nothing.
           Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
           called "Battery") can get that icon too.
 
