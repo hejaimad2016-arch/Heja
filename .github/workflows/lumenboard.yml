@@ -48,7 +48,7 @@ jobs:
           cat > lbx/control <<'LBX_EOF'
           Package: com.lumenext.resources
           Name: LumenBoard Resources (prototype)
-          Version: 0.3.7
+          Version: 0.3.8
           Architecture: iphoneos-arm64
           Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
           Maintainer: lumenext
@@ -73,7 +73,7 @@ jobs:
           </plist>
           LBX_EOF
           cat > lbx/Tweak.x <<'LBX_EOF'
-          // LumenBoard Resources Extension 0.3.7 (prototype, built on GitHub but not tested by its author)
+          // LumenBoard Resources Extension 0.3.8 (prototype, built on GitHub but not tested by its author)
           //
           // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
           //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
@@ -135,12 +135,22 @@ jobs:
           // survey-springboard.txt: the lookups that mention clock/calendar/dial/hand/date, which of them a theme
           // has a file for in Bundles/*springboard*, and the classes and methods that draw those two icons. Theme
           // files made only for the iPhone (name@2x~iphone.png) are also tried on the iPad, last of all.
+          //
+          // 0.3.8: the 0.3.7 survey showed that this iPadOS never asks for the Clock icon's dial, hands or dots by file
+          // name: the only Clock lookup is ClockIconNumbers60 (in the SpringBoardHome bundle) and no theme has a file by
+          // that name, so the theme's ClockIconBackgroundSquare, ClockIconHourHand and the rest are never reached. The
+          // Clock icon is drawn in code by SBHClockApplicationIconImageView. The 0.3.7 class listing also skipped
+          // SBHClockHandsImageSet (no "Icon" in its name). SpringBoard now also writes survey-clock.txt, again read-only:
+          // the methods, instance variables and properties of the classes behind the Clock (and Calendar) icon and, for
+          // the first Clock icon views on screen, their layer tree (what every layer holds, its size and its current
+          // rotation) at first layout and again after 15 and 70 seconds, so the hands can be told apart by how they
+          // move. Nothing is replaced.
 
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
 
-          #define LBX_VERSION @"0.3.7"
+          #define LBX_VERSION @"0.3.8"
           #define LBX_ROOT    @"/var/jb"
           #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
           #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
@@ -1889,6 +1899,358 @@ jobs:
               }
           }
 
+          #pragma mark - Clock icon survey (0.3.8, read-only)
+
+          static NSHashTable *gClockViews;         // Clock icon views seen on screen (weak), SpringBoard only
+          static NSMutableArray *gClockSnapshots;  // what the first Clock icon views looked like, as text
+          static NSString *gClockClassText;        // methods, variables and properties of the classes behind the Clock icon
+          static NSString *gClockHookStatus = @"not installed";
+          static int gClockSeen = 0;
+
+          static NSString *LBXLayerContents(CALayer *layer) {
+              id contents = layer.contents;
+              if (!contents) return @"none";
+              if (CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
+                  CGImageRef image = (__bridge CGImageRef)contents;
+                  return [NSString stringWithFormat:@"CGImage %zux%zu", CGImageGetWidth(image), CGImageGetHeight(image)];
+              }
+              return [NSString stringWithFormat:@"<%@>", NSStringFromClass([contents class])];
+          }
+
+          // One line about an object: images, layers, views, arrays and plain values are described, anything else by class.
+          static NSString *LBXShort(id object, int depth) {
+              if (!object) return @"nil";
+              @try {
+                  if ([object isKindOfClass:[UIImage class]]) {
+                      UIImage *image = object;
+                      CGImageRef cg = image.CGImage;
+                      return [NSString stringWithFormat:@"UIImage %gx%g @%gx cg=%zux%zu rendering=%ld",
+                              image.size.width, image.size.height, image.scale,
+                              cg ? CGImageGetWidth(cg) : (size_t)0, cg ? CGImageGetHeight(cg) : (size_t)0,
+                              (long)image.renderingMode];
+                  }
+                  if ([object isKindOfClass:[CALayer class]]) {
+                      CALayer *layer = object;
+                      return [NSString stringWithFormat:@"%@ name=%@ bounds=%@ contents=%@ sublayers=%lu",
+                              NSStringFromClass([layer class]), layer.name ?: @"-", NSStringFromCGRect(layer.bounds),
+                              LBXLayerContents(layer), (unsigned long)layer.sublayers.count];
+                  }
+                  if ([object isKindOfClass:[UIView class]]) {
+                      UIView *view = object;
+                      return [NSString stringWithFormat:@"%@ frame=%@ hidden=%d alpha=%.2f", NSStringFromClass([view class]),
+                              NSStringFromCGRect(view.frame), view.hidden, view.alpha];
+                  }
+                  if ([object isKindOfClass:[NSArray class]]) {
+                      NSArray *array = object;
+                      NSMutableString *text = [NSMutableString stringWithFormat:@"%@ count=%lu", NSStringFromClass([array class]),
+                                               (unsigned long)array.count];
+                      if (depth < 1) {
+                          for (NSUInteger i = 0; i < array.count && i < 6; i++) {
+                              [text appendFormat:@"\n      [%lu] %@", (unsigned long)i, LBXShort(array[i], depth + 1)];
+                          }
+                      }
+                      return text;
+                  }
+                  if ([object isKindOfClass:[NSDictionary class]]) {
+                      NSDictionary *dictionary = object;
+                      NSArray *keys = dictionary.allKeys;
+                      NSMutableArray *names = [NSMutableArray array];
+                      for (NSUInteger i = 0; i < keys.count && i < 8; i++) [names addObject:[keys[i] description]];
+                      return [NSString stringWithFormat:@"%@ count=%lu keys=%@", NSStringFromClass([dictionary class]),
+                              (unsigned long)dictionary.count, [names componentsJoinedByString:@","]];
+                  }
+                  if ([object isKindOfClass:[NSString class]]) {
+                      NSString *text = object;
+                      return [NSString stringWithFormat:@"\"%@\"", text.length > 80 ? [text substringToIndex:80] : text];
+                  }
+                  if ([object isKindOfClass:[NSNumber class]]) return [(NSNumber *)object stringValue];
+                  return NSStringFromClass([object class]);
+              } @catch (NSException *exception) {
+                  return @"(unreadable)";
+              }
+          }
+
+          // Object-typed instance variables only, and never delegates or weak references (they may point at nothing).
+          static id LBXObjectIvar(id object, Ivar ivar) {
+              const char *type = ivar_getTypeEncoding(ivar);
+              const char *name = ivar_getName(ivar);
+              if (!type || type[0] != '@' || type[1] == '?') return nil;
+              if (name && (strstr(name, "elegate") || strstr(name, "eak"))) return nil;
+              return object_getIvar(object, ivar);
+          }
+
+          // A struct made only of doubles (like the Clock icon's metrics) printed as numbers.
+          static NSString *LBXStructDoubles(const char *type, const void *location) {
+              const double *cursor = (const double *)location;
+              NSMutableString *text = [NSMutableString stringWithString:@"{"];
+              int depth = 0;
+              int count = 0;
+              for (const char *c = type; *c; c++) {
+                  if (*c == '{') {
+                      depth++;
+                      while (*c && *c != '=') c++;
+                      if (!*c) return nil;
+                  } else if (*c == '}') {
+                      depth--;
+                      if (depth <= 0) break;
+                  } else if (*c == 'd') {
+                      [text appendFormat:@"%@%g", count ? @" " : @"", *cursor];
+                      cursor++;
+                      if (++count > 40) break;
+                  } else {
+                      return nil;
+                  }
+              }
+              [text appendString:@"}"];
+              return text;
+          }
+
+          static void LBXAppendIvarNames(NSMutableString *out, Class cls, NSString *label) {
+              unsigned int count = 0;
+              Ivar *ivars = class_copyIvarList(cls, &count);
+              [out appendFormat:@"%@ instance variables (%u):\n", label, count];
+              for (unsigned int i = 0; i < count && i < 60; i++) {
+                  const char *name = ivar_getName(ivars[i]);
+                  const char *type = ivar_getTypeEncoding(ivars[i]);
+                  [out appendFormat:@"  %s  %s\n", name ? name : "?", type ? type : ""];
+              }
+              free(ivars);
+          }
+
+          static void LBXAppendPropertyNames(NSMutableString *out, Class cls, NSString *label) {
+              unsigned int count = 0;
+              objc_property_t *properties = class_copyPropertyList(cls, &count);
+              [out appendFormat:@"%@ properties (%u):\n", label, count];
+              for (unsigned int i = 0; i < count && i < 60; i++) {
+                  const char *name = property_getName(properties[i]);
+                  const char *attributes = property_getAttributes(properties[i]);
+                  [out appendFormat:@"  %s  %s\n", name ? name : "?", attributes ? attributes : ""];
+              }
+              free(properties);
+          }
+
+          static void LBXAppendMethodsMatching(NSMutableString *out, Class cls, NSString *label, NSArray *needles, NSUInteger limit) {
+              unsigned int count = 0;
+              Method *methods = class_copyMethodList(cls, &count);
+              NSMutableArray *lines = [NSMutableArray array];
+              for (unsigned int i = 0; i < count; i++) {
+                  NSString *name = NSStringFromSelector(method_getName(methods[i]));
+                  BOOL match = NO;
+                  for (NSString *needle in needles) {
+                      if ([name rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                          match = YES;
+                          break;
+                      }
+                  }
+                  if (!match) continue;
+                  const char *encoding = method_getTypeEncoding(methods[i]);
+                  [lines addObject:[NSString stringWithFormat:@"-%@  %s", name, encoding ? encoding : ""]];
+              }
+              free(methods);
+              [lines sortUsingSelector:@selector(compare:)];
+              [out appendFormat:@"%@ (%lu matching, first %lu):\n", label, (unsigned long)lines.count,
+               (unsigned long)MIN(limit, lines.count)];
+              for (NSUInteger i = 0; i < lines.count && i < limit; i++) [out appendFormat:@"  %@\n", lines[i]];
+          }
+
+          // The instance variables of a live object with their current values (objects described, numbers and sizes printed).
+          static void LBXAppendIvarValues(NSMutableString *out, id object, NSString *label, int *budget) {
+              Class viewClass = [UIView class];
+              Class rootClass = [NSObject class];
+              for (Class cls = object_getClass(object); cls && cls != viewClass && cls != rootClass; cls = class_getSuperclass(cls)) {
+                  unsigned int count = 0;
+                  Ivar *ivars = class_copyIvarList(cls, &count);
+                  [out appendFormat:@"%@: variables of %s (%u)\n", label, class_getName(cls), count];
+                  for (unsigned int i = 0; i < count && *budget > 0; i++) {
+                      (*budget)--;
+                      const char *name = ivar_getName(ivars[i]);
+                      const char *type = ivar_getTypeEncoding(ivars[i]);
+                      const void *location = (const uint8_t *)(__bridge void *)object + ivar_getOffset(ivars[i]);
+                      NSString *value = @"";
+                      if (type && type[0] == '@') {
+                          id held = LBXObjectIvar(object, ivars[i]);
+                          value = held ? LBXShort(held, 0) : @"nil or not read";
+                      } else if (type) {
+                          switch (type[0]) {
+                              case 'd': value = [NSString stringWithFormat:@"%g", *(const double *)location]; break;
+                              case 'f': value = [NSString stringWithFormat:@"%g", (double)*(const float *)location]; break;
+                              case 'B': value = *(const bool *)location ? @"YES" : @"NO"; break;
+                              case 'c': value = [NSString stringWithFormat:@"%d", (int)*(const signed char *)location]; break;
+                              case 'i': value = [NSString stringWithFormat:@"%d", *(const int *)location]; break;
+                              case 'I': value = [NSString stringWithFormat:@"%u", *(const unsigned int *)location]; break;
+                              case 'q': value = [NSString stringWithFormat:@"%lld", *(const long long *)location]; break;
+                              case 'Q': value = [NSString stringWithFormat:@"%llu", *(const unsigned long long *)location]; break;
+                              case '{':
+                                  if (strncmp(type, "{CGSize=", 8) == 0) {
+                                      value = NSStringFromCGSize(*(const CGSize *)location);
+                                  } else if (strncmp(type, "{CGPoint=", 9) == 0) {
+                                      value = NSStringFromCGPoint(*(const CGPoint *)location);
+                                  } else if (strncmp(type, "{CGRect=", 8) == 0) {
+                                      value = NSStringFromCGRect(*(const CGRect *)location);
+                                  } else {
+                                      value = LBXStructDoubles(type, location) ?: @"(struct)";
+                                  }
+                                  break;
+                              default:
+                                  break;
+                          }
+                      }
+                      [out appendFormat:@"  %s  %s  %@\n", name ? name : "?", type ? type : "", value];
+                  }
+                  free(ivars);
+              }
+          }
+
+          // Objects held in a view's instance variables whose class name contains the given text.
+          static NSArray *LBXObjectIvarsNamed(id object, NSString *needle) {
+              NSMutableArray *found = [NSMutableArray array];
+              Class viewClass = [UIView class];
+              for (Class cls = object_getClass(object); cls && cls != viewClass; cls = class_getSuperclass(cls)) {
+                  unsigned int count = 0;
+                  Ivar *ivars = class_copyIvarList(cls, &count);
+                  for (unsigned int i = 0; i < count; i++) {
+                      id held = LBXObjectIvar(object, ivars[i]);
+                      if (held && [NSStringFromClass([held class]) rangeOfString:needle].location != NSNotFound &&
+                          ![found containsObject:held]) {
+                          [found addObject:held];
+                      }
+                  }
+                  free(ivars);
+              }
+              return found;
+          }
+
+          // The layers of a view as an indented list: what each one holds, how big it is and how far it is turned.
+          static void LBXAppendLayerTree(NSMutableString *out, CALayer *layer, int depth, int *budget) {
+              if (!layer || *budget <= 0 || depth > 6) return;
+              (*budget)--;
+              CATransform3D transform = layer.transform;
+              double angle = atan2(transform.m12, transform.m11) * 180.0 / M_PI;
+              id delegate = layer.delegate;
+              NSString *indent = [@"" stringByPaddingToLength:(NSUInteger)(depth * 2) withString:@" " startingAtIndex:0];
+              [out appendFormat:@"%@%@ name=%@ delegate=%@ bounds=%@ pos=%@ anchor=%@ rot=%.1f alpha=%.2f hidden=%d scale=%g contents=%@ mask=%@\n",
+               indent, NSStringFromClass([layer class]), layer.name ?: @"-", delegate ? NSStringFromClass([delegate class]) : @"-",
+               NSStringFromCGRect(layer.bounds), NSStringFromCGPoint(layer.position), NSStringFromCGPoint(layer.anchorPoint),
+               angle, layer.opacity, layer.hidden, layer.contentsScale, LBXLayerContents(layer), layer.mask ? @"yes" : @"no"];
+              for (CALayer *sub in [layer.sublayers copy]) LBXAppendLayerTree(out, sub, depth + 1, budget);
+          }
+
+          static void LBXSnapshotClockView(UIView *view, NSString *when, BOOL full) {
+              @try {
+                  NSMutableString *out = [NSMutableString string];
+                  NSMutableArray *chain = [NSMutableArray array];
+                  for (UIView *up = view; up && chain.count < 8; up = up.superview) [chain addObject:NSStringFromClass([up class])];
+                  [out appendFormat:@"\n== Clock icon view %@, %@ ==\n", when, [NSDate date]];
+                  [out appendFormat:@"%@ frame=%@ bounds=%@ window=%@ hidden=%d alpha=%.2f subviews=%lu\n",
+                   NSStringFromClass([view class]), NSStringFromCGRect(view.frame), NSStringFromCGRect(view.bounds),
+                   view.window ? NSStringFromClass([view.window class]) : @"none", view.hidden, view.alpha,
+                   (unsigned long)view.subviews.count];
+                  [out appendFormat:@"inside: %@\n", [chain componentsJoinedByString:@" < "]];
+                  if (full) {
+                      for (UIView *sub in view.subviews) [out appendFormat:@"  subview: %@\n", LBXShort(sub, 1)];
+                      int budget = 80;
+                      LBXAppendIvarValues(out, view, @"view", &budget);
+                      for (id held in LBXObjectIvarsNamed(view, @"HandsImageSet")) {
+                          int heldBudget = 60;
+                          LBXAppendIvarValues(out, held, @"hands image set", &heldBudget);
+                      }
+                  }
+                  int layerBudget = full ? 90 : 60;
+                  [out appendString:@"layers:\n"];
+                  LBXAppendLayerTree(out, view.layer, 0, &layerBudget);
+                  @synchronized (gLock) {
+                      if (gClockSnapshots.count < 14) [gClockSnapshots addObject:out];
+                  }
+              } @catch (NSException *exception) {
+              }
+          }
+
+          static NSString *LBXClockClassText(void) {
+              NSMutableString *out = [NSMutableString string];
+              NSArray *names = @[@"SBHClockApplicationIconImageView", @"SBHClockHandsImageSet", @"SBHClockApplicationIcon",
+                                 @"SBUIPreciseClockTimer", @"SBCalendarIconImageProvider", @"SBHCalendarApplicationIcon"];
+              for (NSString *name in names) {
+                  Class cls = NSClassFromString(name);
+                  if (!cls) {
+                      [out appendFormat:@"\n== %@: class not loaded ==\n", name];
+                      continue;
+                  }
+                  NSMutableArray *chain = [NSMutableArray array];
+                  for (Class up = class_getSuperclass(cls); up && chain.count < 6; up = class_getSuperclass(up)) {
+                      [chain addObject:NSStringFromClass(up)];
+                  }
+                  [out appendFormat:@"\n== %@ (superclasses: %@) ==\n", name, [chain componentsJoinedByString:@" < "]];
+                  LBXAppendIvarNames(out, cls, name);
+                  LBXAppendPropertyNames(out, cls, name);
+                  LBXAppendAllMethods(out, cls, [name stringByAppendingString:@" class methods"], YES, 40);
+                  LBXAppendAllMethods(out, cls, [name stringByAppendingString:@" instance methods"], NO, 80);
+              }
+              Class base = NSClassFromString(@"SBIconImageView");
+              if (base) {
+                  [out appendString:@"\n== SBIconImageView (superclass of the Clock icon view) ==\n"];
+                  LBXAppendMethodsMatching(out, base, @"SBIconImageView instance methods about images and layers",
+                                           @[@"image", @"layer", @"content", @"appearance"], 60);
+              }
+              return out;
+          }
+
+          static void LBXWriteClockSurvey(void) {
+              @try {
+                  if (!gClockClassText) gClockClassText = LBXClockClassText();
+                  NSArray *snapshots = nil;
+                  @synchronized (gLock) {
+                      snapshots = [gClockSnapshots copy];
+                  }
+                  NSMutableString *out = [NSMutableString stringWithFormat:@"LumenBoard Resources %@ Clock icon survey (read-only, nothing is replaced)\n", LBX_VERSION];
+                  [out appendFormat:@"Clock icon views seen on screen: %d, view hook: %@\n", gClockSeen, gClockHookStatus];
+                  for (NSString *text in snapshots) [out appendString:text];
+                  [out appendString:@"\n\nCLASSES BEHIND THE CLOCK AND CALENDAR ICONS\n"];
+                  [out appendString:gClockClassText];
+                  [out writeToFile:LBX_DIR @"/survey-clock.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              } @catch (NSException *exception) {
+              }
+          }
+
+          // Called after every layout of a Clock icon view; only the first three views that are on screen are looked at.
+          static void LBXClockViewDidLayout(UIView *view) {
+              if (gClockSeen >= 3) return;
+              @try {
+                  if (!view.window) return;
+                  @synchronized (gLock) {
+                      if ([gClockViews containsObject:view]) return;
+                      [gClockViews addObject:view];
+                      gClockSeen++;
+                  }
+                  __weak UIView *weakView = view;
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      UIView *strongView = weakView;
+                      if (!strongView) return;
+                      LBXSnapshotClockView(strongView, @"at first layout", YES);
+                      LBXWriteClockSurvey();
+                  });
+              } @catch (NSException *exception) {
+              }
+          }
+
+          static void LBXSnapshotAllClockViews(NSString *when) {
+              NSArray *views = nil;
+              @synchronized (gLock) {
+                  views = gClockViews.allObjects;
+              }
+              for (UIView *view in views) LBXSnapshotClockView(view, when, NO);
+              LBXWriteClockSurvey();
+          }
+
+          // Two more looks at the same views, 55 seconds apart, so the hands can be told apart by how they have moved.
+          static void LBXScheduleClockSurvey(void) {
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  LBXSnapshotAllClockViews(@"after 15 s");
+              });
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 70 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  LBXSnapshotAllClockViews(@"after 70 s");
+              });
+          }
+
           #pragma mark - Report (this is what to send back if icons don't change)
 
           static NSString *LBXBuildReport(void) {
@@ -2037,6 +2399,20 @@ jobs:
 
           %end
 
+          // 0.3.8: only looks at the Clock icon views (SpringBoard), changes nothing
+          %group LBXClock
+
+          %hook SBHClockApplicationIconImageView
+
+          - (void)layoutSubviews {
+              %orig;
+              LBXClockViewDidLayout((UIView *)self);
+          }
+
+          %end
+
+          %end
+
           %ctor {
               @autoreleasepool {
                   gProc = NSProcessInfo.processInfo.processName ?: @"?";
@@ -2092,6 +2468,15 @@ jobs:
                               gWatch = NO;
                               LBXWriteSpringBoardSurvey();
                           });
+                          if (NSClassFromString(@"SBHClockApplicationIconImageView")) {
+                              gClockViews = [NSHashTable weakObjectsHashTable];
+                              gClockSnapshots = [NSMutableArray array];
+                              %init(LBXClock);
+                              gClockHookStatus = @"installed";
+                          } else {
+                              gClockHookStatus = @"class SBHClockApplicationIconImageView not found";
+                          }
+                          LBXScheduleClockSurvey();
                       }
 
                       // SpringBoard has no use for a pack that only holds Settings files, so it stays untouched then.
@@ -2135,7 +2520,7 @@ jobs:
           }
           LBX_EOF
           cat > lbx/README.md <<'LBX_EOF'
-          # LumenBoard Resources (prototype 0.3.7)
+          # LumenBoard Resources (prototype 0.3.8)
 
           Adds the two non-icon theme folders that LumenBoard does not read:
 
@@ -2171,6 +2556,11 @@ jobs:
           for, and writes `survey-springboard.txt`: the lookups that mention clock/calendar, which of them an enabled theme
           has a file for, and the classes and methods that draw the Clock and Calendar icons. Theme files made only for the
           iPhone (`name@2x~iphone.png`) are tried on the iPad as a last resort.
+          0.3.8: the 0.3.7 survey showed that the Clock icon's dial, hands and dots are never asked for by file name on this
+          iPadOS (the only Clock lookup is `ClockIconNumbers60`, which no theme has), so they are drawn in code. SpringBoard now
+          also writes `survey-clock.txt` (read-only): the methods, instance variables and properties of the classes behind the
+          Clock and Calendar icons, and the layer tree of the first Clock icon views on screen at first layout and again after
+          15 and 70 seconds. Nothing is replaced yet.
           Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
           called "Battery") can get that icon too.
 
@@ -2182,6 +2572,7 @@ jobs:
           - `themes.txt`             theme folders to read, top = highest priority (created on first respring, edit it)
           - `log.txt`                what was found inside each theme and what got applied
           - `report-Preferences.txt` what the Settings app looked up and what got themed (if Settings may write there)
+          - `survey-clock.txt`        (SpringBoard, read-only) how the Clock icon is built: classes, variables and layers
           - `trace`                  create an empty file with this name to log every image lookup (debugging only)
           - `disable`                create an empty file with this name to switch the tweak off
 
