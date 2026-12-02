@@ -2,16 +2,28 @@ name: Build LumenBoard Resources (rootless)
 
 # Upload this file into the .github/workflows folder of your repo (it replaces lumenboard.yml there).
 # The finished .deb is attached to the run and also published under Releases (newest release = latest build).
+# The Mac type is chosen in the runs-on line below: GitHub is short of Apple-silicon Macs right now, so Intel Macs are used
+# (the tweak is built for the iPad either way). To try another one, use Actions > Run workflow and type its name.
 # It writes the whole project itself, builds a rootless .deb with Theos and attaches it to the run.
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Mac to build on (macos-15-intel, macos-26-intel, macos-26 or macos-15)"
+        required: false
+        default: "macos-15-intel"
   push:
     branches: ['**']
 
+# a new run cancels older ones that are still waiting or running
+concurrency:
+  group: lumenboard-build
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     permissions:
       contents: write
     steps:
