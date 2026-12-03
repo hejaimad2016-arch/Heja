@@ -157,14 +157,14 @@ jobs:
           // clock.txt can change a pivot or a size. clock-off switches the Clock theming off, and if SpringBoard ends twice
           // in a row soon after it began, it switches itself off (clock-pending). survey-clock.txt logs what was used.
           //
-          // 0.4.1: two Clock fixes, from the 0.4.0 screenshot (hands far bigger than the icon, grey square corners behind it).
-          // (1) The face was drawn with -[UIImage drawInRect:], which always paints with the normal blend mode and ignores
-          // CGContextSetBlendMode, so the stock face was laid over the theme's face and only the theme's square plate showed, in the
-          // four corners. It now uses drawInRect:blendMode:alpha: with destination-in, so the theme's face takes the stock icon's shape.
-          // (2) The hands and dots were used at their own point size (as if made for a 60 point icon), but the Parashit White pictures
-          // are drawn for a bigger canvas (their face is 256 px). Each part now keeps the size and turning point SpringBoard gave the
-          // stock layer and only gets the theme's picture, like a replaced PNG would. clock.txt "size face" sizes the parts like the
-          // theme's own face instead. survey-clock.txt says, for every part, what was used and the numbers behind it.
+          // 0.4.1: fixes after the first 0.4.0 run. The theme's Clock face was drawn first and the stock face was then
+          // drawn over it (UIImage drawInRect: resets the blend mode to normal), so only the theme's corners showed; the
+          // blend mode is now given to the draw call, and the face is kept only where the stock image has pixels. The hands
+          // were drawn at the size the file says, but the theme draws them for a 256 pixel face, so they came out about
+          // twice as long as the icon. Each hand is now sized so that its tip is as far from the turning point as the
+          // stock hand's tip (17.4, 27 and 25 points on a 60 point icon) and its thickness follows from the file; the dots
+          // take the scale of the hand they belong to. clock.txt gets "width", and the theme files in use are copied to
+          // clock-parts/ next to the logs.
 
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
@@ -1919,7 +1919,7 @@ jobs:
               }
           }
 
-          #pragma mark - Clock icon (0.4.0: the theme's Clock face, hands and dots, and a log of what was done)
+          #pragma mark - Clock icon (0.4.1: the theme's Clock face, hands and dots, and a log of what was done)
 
           // Same layout as SBIconImageInfo (size, scale, corner radius): SpringBoard passes it by value to the class methods hooked below.
           typedef struct {
@@ -1945,10 +1945,6 @@ jobs:
           static int gClockFaceThemed = 0;
           static int gClockHandsApplied = 0;
           static char kLBXFaceKey;
-          static char kLBXStockKey;                     // CALayer: what SpringBoard set (size, turning point, icon width) before the theme went in
-          static char kLBXOursKey;                      // CALayer: what the theming itself set last
-          static NSString *gClockSizeMode = @"stock";   // clock.txt "size": stock (the default) or face
-          static NSMutableDictionary *gClockSizing;     // part -> how its size and turning point were worked out, for survey-clock.txt
 
           // Files of the enabled LumenBoard themes in Bundles/*springboard*; the first theme that has a file wins.
           static NSDictionary *LBXClockIndex(void) {
@@ -2023,7 +2019,7 @@ jobs:
               return YES;
           }
 
-          // clock.txt: lines like "hours pivot 0.5 0.79", "minutes scale 1.1", "face off" or "size face". Lines starting with # are ignored.
+          // clock.txt: lines like "hours pivot 0.5 0.79", "minutes scale 1.1" or "face off". Lines starting with # are ignored.
           static NSDictionary *LBXClockReadConfig(void) {
               NSMutableDictionary *config = [NSMutableDictionary dictionary];
               NSString *text = [NSString stringWithContentsOfFile:LBX_DIR @"/clock.txt" encoding:NSUTF8StringEncoding error:nil];
@@ -2035,16 +2031,14 @@ jobs:
                       if (word.length) [words addObject:word];
                   }
                   if (words.count < 2) continue;
-                  if ([words[0] isEqualToString:@"size"]) {
-                      config[@"size"] = @{@"mode": words[1]};
-                      continue;
-                  }
                   NSMutableDictionary *entry = config[words[0]] ?: [NSMutableDictionary dictionary];
                   NSString *key = words[1];
                   if ([key isEqualToString:@"off"]) {
                       entry[@"off"] = @YES;
                   } else if ([key isEqualToString:@"scale"] && words.count >= 3) {
                       entry[@"scale"] = @([words[2] doubleValue]);
+                  } else if ([key isEqualToString:@"width"] && words.count >= 3) {
+                      entry[@"width"] = @([words[2] doubleValue]);
                   } else if ([key isEqualToString:@"pivot"] && words.count >= 3) {
                       if (words.count >= 4) {
                           entry[@"pivotX"] = @([words[2] doubleValue]);
@@ -2058,19 +2052,12 @@ jobs:
               return config;
           }
 
-          // How wide the theme's own Clock face is, in points (the theme draws its hands and dots on the same canvas), or 0 if unknown.
-          static double LBXClockCanvasWidth(NSString *partPath) {
-              NSString *dir = [partPath stringByDeletingLastPathComponent];
-              NSMutableDictionary *files = [NSMutableDictionary dictionary];
-              for (NSString *file in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
-                  files[file.lowercaseString] = [dir stringByAppendingPathComponent:file];
-              }
-              NSString *facePath = LBXLookup(files, LBXCandidates(@"clockiconbackgroundsquare", @"png", LBXScreenScale(), LBXIsPad()));
-              UIImage *face = facePath ? LBXLoadImage(facePath) : nil;
-              return face ? face.size.width : 0;
-          }
+          static NSDictionary *LBXClockPart(NSString *part);   // defined below; the dots look up the hand they belong to
 
           // The theme's file for one part of the Clock icon, with where it turns and how big it is, or nil when there is none.
+          // The hands are sized from their tips: whatever size the theme drew them at, the tip ends up as far from the turning
+          // point as the stock hand's tip (on a 60 point icon: 17.4, 27 and 25 points), and the thickness follows from the
+          // file. "unit" is how many points one pixel of the file is on a 60 point icon.
           static NSDictionary *LBXBuildClockPart(NSString *part) {
               NSDictionary *entry = gClockConfig[part];
               if ([entry[@"off"] boolValue]) return nil;
@@ -2079,39 +2066,59 @@ jobs:
               if (!path) return nil;
               UIImage *image = LBXLoadImage(path);
               if (!image || !image.CGImage) return nil;
+              size_t pixelsWide = CGImageGetWidth(image.CGImage);
+              size_t pixelsHigh = CGImageGetHeight(image.CGImage);
 
-              double pivotX = 0.5;
+              double userScale = [entry[@"scale"] doubleValue] > 0 ? [entry[@"scale"] doubleValue] : 1.0;
+              double widthFactor = [entry[@"width"] doubleValue] > 0 ? [entry[@"width"] doubleValue] : 1.0;
+              double pivotX = entry[@"pivotX"] ? [entry[@"pivotX"] doubleValue] : 0.5;
               double pivotY = 0.5;
-              NSString *note = @"turns about the image centre";
+              double baseUnit = 0.5;
+              NSString *note = @"drawn over the whole icon, kept to the shape of the stock icon image";
               int hand = [part isEqualToString:@"hours"] ? 1 : [part isEqualToString:@"minutes"] ? 2 : [part isEqualToString:@"seconds"] ? 3 : 0;
+              int dot = [part isEqualToString:@"blackdot"] ? 1 : [part isEqualToString:@"reddot"] ? 3 : 0;
               if (hand) {
-                  // how far down the stock hand its turning point is (the stock layers' own anchor points)
-                  static const double stock[4] = {0.5, 0.7904, 0.8561, 0.8745};
+                  // the stock hands on a 60 point icon: how far the tip is from the turning point, and how far down the hand that is
+                  static const double stockTip[4] = {0, 17.39, 26.97, 24.92};
+                  static const double stockPivot[4] = {0.5, 0.7904, 0.8561, 0.8745};
                   size_t top = 0;
-                  size_t bottom = 0;
-                  size_t height = 0;
-                  if (LBXAlphaRows(image.CGImage, &top, &bottom, &height)) {
-                      double t = (double)top / (double)height;
-                      double b = (double)bottom / (double)height;
-                      if (b <= 0.62) {
-                          note = [NSString stringWithFormat:@"hand in the upper half (rows %zu-%zu of %zu): turns about the image centre", top, bottom, height];
-                      } else {
-                          pivotY = t + stock[hand] * (b - t);
-                          note = [NSString stringWithFormat:@"hand and tail (rows %zu-%zu of %zu): turns %.3f of the way down the hand, like the stock hand", top, bottom, height, stock[hand]];
-                      }
-                  } else {
-                      pivotY = stock[hand];
-                      note = @"image not readable: turns where the stock hand does";
+                  size_t bottom = pixelsHigh;
+                  size_t height = pixelsHigh;
+                  if (!LBXAlphaRows(image.CGImage, &top, &bottom, &height)) {
+                      top = 0;
+                      bottom = pixelsHigh;
                   }
+                  double high = (double)pixelsHigh;
+                  double pivotRow;
+                  if ((double)bottom / high <= 0.62) {
+                      pivotRow = 0.5 * high;
+                      note = [NSString stringWithFormat:@"hand in the upper half (rows %zu-%zu of %zu): turns about the image centre",
+                              top, bottom, pixelsHigh];
+                  } else {
+                      pivotRow = (double)top + stockPivot[hand] * (double)(bottom - top);
+                      note = [NSString stringWithFormat:@"hand and tail (rows %zu-%zu of %zu): turns where the stock hand does, %.0f%% of the way down it",
+                              top, bottom, pixelsHigh, stockPivot[hand] * 100.0];
+                  }
+                  if (entry[@"pivotY"]) {
+                      pivotRow = [entry[@"pivotY"] doubleValue] * high;
+                      note = [note stringByAppendingString:@" (pivot set in clock.txt)"];
+                  }
+                  double tipPixels = pivotRow - (double)top;
+                  if (tipPixels < 1.0) tipPixels = 1.0;
+                  pivotY = pivotRow / high;
+                  baseUnit = stockTip[hand] / tipPixels;
+                  note = [note stringByAppendingFormat:@"; the tip is %.1f pt from the turning point", stockTip[hand]];
+              } else if (dot) {
+                  NSDictionary *owner = LBXClockPart(dot == 1 ? @"hours" : @"seconds");
+                  if (owner) baseUnit = [owner[@"baseUnit"] doubleValue];
+                  note = owner ? @"turns about the image centre, drawn at the scale of its hand"
+                               : @"turns about the image centre, drawn at the size of a file made for a 120 pixel icon";
+                  if (entry[@"pivotY"]) pivotY = [entry[@"pivotY"] doubleValue];
               }
-              double scale = 1.0;
-              if ([entry[@"scale"] doubleValue] > 0) scale = [entry[@"scale"] doubleValue];
-              if (entry[@"pivotX"]) pivotX = [entry[@"pivotX"] doubleValue];
-              if (entry[@"pivotY"]) pivotY = [entry[@"pivotY"] doubleValue];
-              if (entry[@"pivotX"] || entry[@"pivotY"]) note = [note stringByAppendingString:@" (pivot set in clock.txt)"];
-              double canvas = [part isEqualToString:@"face"] ? 0 : LBXClockCanvasWidth(path);
-              return @{@"image": image, @"path": path, @"pivotX": @(pivotX), @"pivotY": @(pivotY), @"scale": @(scale), @"note": note,
-                       @"setX": @(entry[@"pivotX"] != nil), @"setY": @(entry[@"pivotY"] != nil), @"canvas": @(canvas)};
+              return @{@"image": image, @"path": path,
+                       @"pivotX": @(pivotX), @"pivotY": @(pivotY),
+                       @"baseUnit": @(baseUnit), @"unit": @(baseUnit * userScale), @"widthFactor": @(widthFactor),
+                       @"pixelsWide": @((double)pixelsWide), @"pixelsHigh": @((double)pixelsHigh), @"note": note};
           }
 
           static NSDictionary *LBXClockPart(NSString *part) {
@@ -2168,8 +2175,7 @@ jobs:
                   UIImage *themed = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
                       CGRect rect = CGRectMake(0, 0, size.width, size.height);
                       [face drawInRect:rect];
-                      // -[UIImage drawInRect:] always paints with the normal blend mode and ignores CGContextSetBlendMode, so a plain
-                      // drawInRect: here laid the stock face over the theme's (the theme's square plate then showed as grey corners).
+                      // -drawInRect: resets the blend mode to normal, so the mode has to be given to the draw call itself
                       [original drawInRect:rect blendMode:kCGBlendModeDestinationIn alpha:1.0];
                   }];
                   if (!themed) return original;
@@ -2191,79 +2197,6 @@ jobs:
               return [layer isKindOfClass:[CALayer class]] ? layer : nil;
           }
 
-          // What SpringBoard itself set on one of the Clock icon's layers (size and turning point) before the theme went in.
-          typedef struct {
-              BOOL known;
-              CGSize size;
-              CGPoint anchor;
-          } LBXStockLayer;
-
-          // It is kept on the layer (kLBXStockKey, with the icon width it was taken at) and taken afresh whenever SpringBoard sets the
-          // layer again, which is when the layer no longer shows what the theming set last (kLBXOursKey).
-          static LBXStockLayer LBXClockStock(CALayer *layer, CGFloat iconWidth) {
-              LBXStockLayer result;
-              result.known = NO;
-              result.size = CGSizeZero;
-              result.anchor = CGPointZero;
-              CGRect b = layer.bounds;
-              CGPoint a = layer.anchorPoint;
-              NSArray *ours = objc_getAssociatedObject(layer, &kLBXOursKey);
-              BOOL isOurs = ours.count == 4 &&
-                            fabs(b.size.width - [ours[0] doubleValue]) < 0.01 &&
-                            fabs(b.size.height - [ours[1] doubleValue]) < 0.01 &&
-                            fabs(a.x - [ours[2] doubleValue]) < 0.001 &&
-                            fabs(a.y - [ours[3] doubleValue]) < 0.001;
-              if (!isOurs && b.size.width > 0.2 && b.size.height > 0.2) {
-                  objc_setAssociatedObject(layer, &kLBXStockKey, @[@(b.size.width), @(b.size.height), @(a.x), @(a.y), @(iconWidth)],
-                                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-              }
-              NSArray *stock = objc_getAssociatedObject(layer, &kLBXStockKey);
-              if (stock.count == 5 && [stock[4] doubleValue] > 1) {
-                  double ratio = iconWidth / [stock[4] doubleValue];   // the icon may have been resized since
-                  result.known = YES;
-                  result.size = CGSizeMake([stock[0] doubleValue] * ratio, [stock[1] doubleValue] * ratio);
-                  result.anchor = CGPointMake([stock[2] doubleValue], [stock[3] doubleValue]);
-              }
-              return result;
-          }
-
-          // Size and turning point of one Clock part. By default (clock.txt "size stock") a part keeps the size and the turning point of
-          // the stock layer and only its picture is the theme's: that is where the system's own hand or dot sits, whatever size the
-          // theme drew its picture at. When the stock layer is not known yet (or looks wrong), or with "size face", the picture is used
-          // at its own size scaled like the theme's face (the face and the hands share one canvas), turning where LBXBuildClockPart
-          // worked out.
-          static void LBXClockTarget(NSString *name, NSDictionary *part, CGFloat iconWidth, LBXStockLayer stock,
-                                     CGSize *bounds, CGPoint *anchor, NSString **how) {
-              UIImage *image = part[@"image"];
-              double user = [part[@"scale"] doubleValue];
-              BOOL hand = [name isEqualToString:@"hours"] || [name isEqualToString:@"minutes"] || [name isEqualToString:@"seconds"];
-              BOOL useStock = stock.known && ![gClockSizeMode isEqualToString:@"face"];
-              if (useStock) {
-                  double reach = stock.anchor.y * stock.size.height;   // how far a stock hand reaches from its turning point
-                  if (hand) {
-                      useStock = reach > iconWidth * 0.08 && reach < iconWidth * 0.5;
-                  } else {
-                      useStock = stock.size.width > iconWidth * 0.01 && stock.size.width < iconWidth * 0.3;
-                  }
-              }
-              if (useStock) {
-                  *bounds = CGSizeMake(stock.size.width * user, stock.size.height * user);
-                  *anchor = CGPointMake([part[@"setX"] boolValue] ? [part[@"pivotX"] doubleValue] : stock.anchor.x,
-                                        [part[@"setY"] boolValue] ? [part[@"pivotY"] doubleValue] : stock.anchor.y);
-                  *how = [NSString stringWithFormat:@"stock layer %.1fx%.1f pt turning (%.3f, %.3f), times clock.txt size %g, the theme's picture stretched into it",
-                          stock.size.width, stock.size.height, anchor->x, anchor->y, user];
-              } else {
-                  double canvas = [part[@"canvas"] doubleValue];
-                  double base = canvas > 1 ? iconWidth / canvas : iconWidth / 60.0;
-                  *bounds = CGSizeMake(image.size.width * base * user, image.size.height * base * user);
-                  *anchor = CGPointMake([part[@"pivotX"] doubleValue], [part[@"pivotY"] doubleValue]);
-                  *how = [NSString stringWithFormat:@"the theme's own size: canvas %.0f pt shown at %.0f pt, factor %.3f, times clock.txt size %g, turning (%.3f, %.3f) (%@)",
-                          canvas > 1 ? canvas : 60.0, (double)iconWidth, base, user, anchor->x, anchor->y,
-                          [gClockSizeMode isEqualToString:@"face"] ? @"size face is set in clock.txt"
-                                                                   : (stock.known ? @"the stock layer looked wrong" : @"stock layer not known yet")];
-              }
-          }
-
           // Puts the theme's hands and dots into the Clock icon's five layers. Safe to call as often as you like: a layer that
           // already shows the theme's image at the right size and turning point is left alone.
           static void LBXClockHands(id view) {
@@ -2272,6 +2205,7 @@ jobs:
                   UIView *clockView = (UIView *)view;
                   CGFloat width = clockView.bounds.size.width;
                   if (width < 8) return;
+                  CGFloat factor = width / 60.0;   // the sizes in the parts are for a 60 point icon
                   CGPoint center = CGPointMake(CGRectGetMidX(clockView.bounds), CGRectGetMidY(clockView.bounds));
                   static NSString *const partNames[5] = {@"hours", @"minutes", @"seconds", @"blackdot", @"reddot"};
                   static const char *const ivarNames[5] = {"_hours", "_minutes", "_seconds", "_hourMinuteDot", "_secondDot"};
@@ -2281,11 +2215,10 @@ jobs:
                       if (!image) continue;
                       CALayer *layer = LBXClockLayer(view, ivarNames[i]);
                       if (!layer) continue;
-                      LBXStockLayer stock = LBXClockStock(layer, width);   // before anything below changes the layer
-                      CGSize bounds = CGSizeZero;
-                      CGPoint anchor = CGPointZero;
-                      NSString *how = nil;
-                      LBXClockTarget(partNames[i], part, width, stock, &bounds, &anchor, &how);
+                      CGFloat unit = [part[@"unit"] doubleValue] * factor;
+                      CGSize bounds = CGSizeMake([part[@"pixelsWide"] doubleValue] * unit * [part[@"widthFactor"] doubleValue],
+                                                 [part[@"pixelsHigh"] doubleValue] * unit);
+                      CGPoint anchor = CGPointMake([part[@"pivotX"] doubleValue], [part[@"pivotY"] doubleValue]);
                       BOOL same = layer.contents == (__bridge id)image.CGImage &&
                                   fabs(layer.bounds.size.width - bounds.width) < 0.01 &&
                                   fabs(layer.bounds.size.height - bounds.height) < 0.01 &&
@@ -2299,16 +2232,11 @@ jobs:
                       [CATransaction setDisableActions:YES];
                       layer.contents = (__bridge id)image.CGImage;
                       layer.contentsScale = image.scale;
-                      layer.contentsGravity = kCAGravityResize;
+                      layer.minificationFilter = kCAFilterTrilinear;
                       layer.bounds = CGRectMake(0, 0, bounds.width, bounds.height);
                       layer.anchorPoint = anchor;
                       layer.position = center;
                       [CATransaction commit];
-                      objc_setAssociatedObject(layer, &kLBXOursKey, @[@(bounds.width), @(bounds.height), @(anchor.x), @(anchor.y)],
-                                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                      @synchronized (gLock) {
-                          gClockSizing[partNames[i]] = how;
-                      }
                       gClockHandsApplied++;
                   }
               } @catch (NSException *exception) {
@@ -2317,24 +2245,35 @@ jobs:
 
           static void LBXClockSetup(void) {
               NSFileManager *fm = [NSFileManager defaultManager];
-              if (![fm fileExistsAtPath:LBX_DIR @"/clock.txt"]) {
+              NSString *existing = [NSString stringWithContentsOfFile:LBX_DIR @"/clock.txt" encoding:NSUTF8StringEncoding error:nil];
+              BOOL writeTemplate = !existing;
+              if (existing && [existing rangeOfString:@"width"].location == NSNotFound) {
+                  // the template of an earlier version, with no settings of the user's own in it: replace it
+                  BOOL hasSettings = NO;
+                  for (NSString *line in [existing componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                      NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                      if (trimmed.length && ![trimmed hasPrefix:@"#"]) {
+                          hasSettings = YES;
+                          break;
+                      }
+                  }
+                  writeTemplate = !hasSettings;
+              }
+              if (writeTemplate) {
                   NSString *template = @"# LumenBoard Resources: how the theme's Clock parts are placed (optional, respring after editing).\n"
                                        @"# Parts: face hours minutes seconds blackdot reddot. One setting per line, for example:\n"
                                        @"#\n"
-                                       @"#   hours pivot 0.5 0.79    where the hand turns, as fractions of its image (x y; 0 0 is the top left).\n"
-                                       @"#                           A single number is y: 1 is the bottom end of the image.\n"
-                                       @"#   minutes scale 1.1       make a part 10 percent bigger (0.9 is smaller)\n"
+                                       @"#   hours scale 1.1         make a part 10 percent bigger (0.9 is smaller); a hand's tip stays as far out as\n"
+                                       @"#                           the stock hand's tip unless you scale it\n"
+                                       @"#   minutes width 1.5       make a hand 50 percent thicker without making it longer\n"
+                                       @"#   seconds pivot 0.8       where a hand turns, as a fraction of its image height from the tip end\n"
+                                       @"#                           (1 is the far end of the image); x y also works, 0 0 is the top left\n"
                                        @"#   face off                keep the stock part\n"
-                                       @"#   size face               size the parts like the theme's own face. Without it (size stock) a part keeps\n"
-                                       @"#                           the size and turning point of the stock hand or dot and only gets the theme's picture.\n"
                                        @"#\n"
                                        @"# survey-clock.txt says which file and which turning point every part used.\n";
                   [template writeToFile:LBX_DIR @"/clock.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
               }
               gClockConfig = LBXClockReadConfig();
-              NSDictionary *sizeLine = [gClockConfig[@"size"] isKindOfClass:[NSDictionary class]] ? gClockConfig[@"size"] : nil;
-              gClockSizeMode = [sizeLine[@"mode"] isEqualToString:@"face"] ? @"face" : @"stock";
-              gClockSizing = [NSMutableDictionary dictionary];
               gClockParts = [NSMutableDictionary dictionary];
               gClockFaceCache = [NSMapTable weakToStrongObjectsMapTable];
               NSString *pending = [NSString stringWithContentsOfFile:LBX_DIR @"/clock-pending" encoding:NSUTF8StringEncoding error:nil];
@@ -2369,13 +2308,9 @@ jobs:
               CATransform3D transform = layer.transform;
               double angle = atan2(transform.m12, transform.m11) * 180.0 / M_PI;
               NSString *indent = [@"" stringByPaddingToLength:(NSUInteger)(depth * 2) withString:@" " startingAtIndex:0];
-              NSArray *stock = objc_getAssociatedObject(layer, &kLBXStockKey);
-              NSString *stockText = stock.count == 5 ? [NSString stringWithFormat:@" stock-before-theme={%.1f, %.1f} anchor-y=%.4f",
-                                                        [stock[0] doubleValue], [stock[1] doubleValue], [stock[3] doubleValue]] : @"";
-              [out appendFormat:@"%@%@ bounds=%@ pos=%@ anchor=%@ rot=%.1f alpha=%.2f hidden=%d scale=%g contents=%@%@\n",
+              [out appendFormat:@"%@%@ bounds=%@ pos=%@ anchor=%@ rot=%.1f alpha=%.2f hidden=%d scale=%g contents=%@\n",
                indent, NSStringFromClass([layer class]), NSStringFromCGRect(layer.bounds), NSStringFromCGPoint(layer.position),
-               NSStringFromCGPoint(layer.anchorPoint), angle, layer.opacity, layer.hidden, layer.contentsScale, LBXLayerContents(layer),
-               stockText];
+               NSStringFromCGPoint(layer.anchorPoint), angle, layer.opacity, layer.hidden, layer.contentsScale, LBXLayerContents(layer)];
               for (CALayer *sub in [layer.sublayers copy]) LBXAppendLayerTree(out, sub, depth + 1, budget);
           }
 
@@ -2400,7 +2335,6 @@ jobs:
               NSMutableString *out = [NSMutableString string];
               [out appendFormat:@"Clock theming: %@\n", gClockThemeOn ? @"on" : @"off"];
               [out appendFormat:@"Status: %@\n", gClockStatus];
-              [out appendFormat:@"Size mode: %@ (clock.txt: size stock or size face)\n", gClockSizeMode];
               [out appendFormat:@"View hook: %@. Clock icon views seen on screen: %d\n", gClockHookStatus, gClockSeen];
               [out appendFormat:@"Face: icon image requests %d, themed %d. Hands and dots: layers changed %d times.\n",
                gClockFaceCalls, gClockFaceThemed, gClockHandsApplied];
@@ -2414,21 +2348,32 @@ jobs:
                       [out appendFormat:@"  %@: no theme file used (none found, or off), the stock one stays\n", part];
                       continue;
                   }
-                  if ([part isEqualToString:@"face"]) {
-                      [out appendFormat:@"  %@: %@\n      %zux%zu px, scale %g: drawn into the stock icon's own shape (destination-in)\n", part, info[@"path"],
-                       CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage), image.scale];
-                      continue;
+                  double unit = [info[@"unit"] doubleValue];
+                  [out appendFormat:@"  %@: %@\n      %zux%zu px", part, info[@"path"], CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage)];
+                  if (![part isEqualToString:@"face"]) {
+                      [out appendFormat:@", %.2f x %.2f pt on a 60 pt icon, pivot (%.3f, %.3f)",
+                       [info[@"pixelsWide"] doubleValue] * unit * [info[@"widthFactor"] doubleValue],
+                       [info[@"pixelsHigh"] doubleValue] * unit, [info[@"pivotX"] doubleValue], [info[@"pivotY"] doubleValue]];
                   }
-                  NSString *sizing = nil;
-                  @synchronized (gLock) {
-                      sizing = gClockSizing[part];
-                  }
-                  [out appendFormat:@"  %@: %@\n      %zux%zu px, scale %g, clock.txt size factor %g, the picture's own turning point (%.3f, %.3f): %@\n      used: %@\n",
-                   part, info[@"path"], CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage), image.scale,
-                   [info[@"scale"] doubleValue], [info[@"pivotX"] doubleValue], [info[@"pivotY"] doubleValue], info[@"note"],
-                   sizing ?: @"(nothing applied yet: no Clock icon was laid out so far)"];
+                  [out appendFormat:@": %@\n", info[@"note"]];
               }
               return out;
+          }
+
+          // Copies the theme files the Clock theming uses into clock-parts/ next to the logs, so they are easy to find and send.
+          static void LBXClockCopyParts(void) {
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSString *dir = LBX_DIR @"/clock-parts";
+                  [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                  for (NSString *part in @[@"face", @"hours", @"minutes", @"seconds", @"blackdot", @"reddot"]) {
+                      NSString *path = LBXClockPart(part)[@"path"];
+                      if (!path) continue;
+                      NSString *target = [dir stringByAppendingPathComponent:path.lastPathComponent];
+                      if (![fm fileExistsAtPath:target]) [fm copyItemAtPath:path toPath:target error:nil];
+                  }
+              });
           }
 
           static void LBXWriteClockSurvey(void) {
@@ -2439,6 +2384,7 @@ jobs:
                   }
                   NSMutableString *out = [NSMutableString stringWithFormat:@"LumenBoard Resources %@ Clock theming log\n", LBX_VERSION];
                   [out appendString:LBXClockThemeText()];
+                  if (gClockThemeOn) LBXClockCopyParts();
                   [out appendString:@"\nThe Clock icon's layers: five hand and dot layers inside the icon, as they are after the theming.\n"];
                   for (NSString *text in snapshots) [out appendString:text];
                   [out writeToFile:LBX_DIR @"/survey-clock.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -2787,7 +2733,7 @@ jobs:
           }
           LBX_EOF
           cat > lbx/README.md <<'LBX_EOF'
-          # LumenBoard Resources (prototype 0.4.0)
+          # LumenBoard Resources (prototype 0.4.1)
 
           Adds the two non-icon theme folders that LumenBoard does not read:
 
@@ -2834,11 +2780,9 @@ jobs:
           there. The face keeps the stock icon's rounded shape. Where a hand turns is worked out from its image; `clock.txt`
           (created on the first start) moves a pivot or resizes a part. `clock-off` switches the Clock theming off, and it
           switches itself off if SpringBoard ends twice in a row soon after it began (delete `clock-pending` to try again).
-          0.4.1: Clock fixes. The face was drawn with a call that ignores the blend mode, so the stock face lay over the theme's and the
-          theme's square plate showed in the four corners (it now takes the stock icon's shape). The hands and dots were used at their own
-          point size, which is far too big for the Parashit White pictures; each part now keeps the size and turning point of the stock
-          layer and only gets the theme's picture. `clock.txt` can say `size face` to size the parts like the theme's own face instead, and
-          `survey-clock.txt` tells for every part which of the two was used and the numbers behind it.
+          0.4.1: the Clock face is now really drawn (the stock face used to cover it), and each hand is sized so its tip reaches as
+          far as the stock hand's tip, whatever size the theme drew it at; the dots follow their hand. `clock.txt` also takes
+          `width`. The theme files in use are copied to `clock-parts/`.
           Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
           called "Battery") can get that icon too.
 
@@ -2851,9 +2795,10 @@ jobs:
           - `log.txt`                what was found inside each theme and what got applied
           - `report-Preferences.txt` what the Settings app looked up and what got themed (if Settings may write there)
           - `survey-clock.txt`        (SpringBoard) which file every Clock part used, where it turns, and the Clock icon's layers
-          - `clock.txt`               optional: move a hand's pivot, resize a Clock part or choose `size face` (a template is written on the first start)
+          - `clock.txt`               optional: move a hand's pivot or resize a Clock part (a template is written on the first start)
           - `clock-off`               create an empty file with this name to keep the stock Clock icon
           - `clock-pending`           written while the Clock theming starts; if it is left behind twice, the Clock theming stays off
+          - `clock-parts/`            copies of the theme files the Clock theming uses, next to the logs
           - `trace`                  create an empty file with this name to log every image lookup (debugging only)
           - `disable`                create an empty file with this name to switch the tweak off
 
