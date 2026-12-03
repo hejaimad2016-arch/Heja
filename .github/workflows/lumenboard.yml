@@ -1,0 +1,2891 @@
+name: Build LumenBoard Resources (rootless)
+
+# Upload this file into the .github/workflows folder of your repo (it replaces lumenboard.yml there).
+# The finished .deb is attached to the run and also published under Releases (newest release = latest build).
+# The Mac type is chosen in the runs-on line below: GitHub is short of Apple-silicon Macs right now, so Intel Macs are used
+# (the tweak is built for the iPad either way). To try another one, use Actions > Run workflow and type its name.
+# It writes the whole project itself, builds a rootless .deb with Theos and attaches it to the run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Mac to build on (macos-15-intel, macos-26-intel, macos-26 or macos-15)"
+        required: false
+        default: "macos-15-intel"
+  push:
+    branches: ['**']
+
+# a new run cancels older ones that are still waiting or running
+concurrency:
+  group: lumenboard-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Write project files
+        run: |
+          mkdir -p lbx
+          cat > lbx/Makefile <<'LBX_EOF'
+          TARGET := iphone:clang:latest:17.0
+          ARCHS = arm64 arm64e
+          THEOS_PACKAGE_SCHEME = rootless
+
+          include $(THEOS)/makefiles/common.mk
+
+          TWEAK_NAME = LumenBoardResources
+
+          LumenBoardResources_FILES = Tweak.x
+          LumenBoardResources_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+          LumenBoardResources_FRAMEWORKS = UIKit
+
+          include $(THEOS_MAKE_PATH)/tweak.mk
+          LBX_EOF
+          cat > lbx/control <<'LBX_EOF'
+          Package: com.lumenext.resources
+          Name: LumenBoard Resources (prototype)
+          Version: 0.4.1
+          Architecture: iphoneos-arm64
+          Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
+          Maintainer: lumenext
+          Author: lumenext
+          Section: Tweaks
+          Depends: mobilesubstrate, firmware (>= 17.0)
+          LBX_EOF
+          cat > lbx/LumenBoardResources.plist <<'LBX_EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Filter</key>
+            <dict>
+              <key>Bundles</key>
+              <array>
+                <string>com.apple.springboard</string>
+                <string>com.apple.Preferences</string>
+              </array>
+            </dict>
+          </dict>
+          </plist>
+          LBX_EOF
+          cat > lbx/Tweak.x <<'LBX_EOF'
+          // LumenBoard Resources Extension 0.4.1 (prototype, built on GitHub but not tested by its author)
+          //
+          // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
+          //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
+          //   UIImages/<name>.png          replacements for UIKit images, looked up by name
+          // This tweak adds those two folders in the Settings app (and in SpringBoard, only when a listed
+          // theme has something for it) for the themes listed in
+          //   /var/jb/var/mobile/Library/LumenBoardResources/themes.txt   (one theme folder per line, top wins)
+          // Only image files are redirected. Create a file called "disable" next to themes.txt to switch it
+          // off. Start-up details and what got themed are written to log.txt / report-<process>.txt in the same
+          // folder and, for Settings, to the key LBXReport in com.apple.Preferences.plist.
+          //
+          // 0.3.0: the 0.2.0 report showed that on this iOS version the Settings rows never ask for their icons
+          // by name (no lookups at all), so the hooks above cannot reach them. Settings now also looks at the
+          // icon-sized image views inside its rows, matches the row title ("Wi-Fi") against the icon file names
+          // of the theme's Settings folders and swaps the image. The report lists every row it saw, what its
+          // image was and why it did or did not match, so the next version can be aimed properly.
+          //
+          // 0.3.1: the 0.3.0 report showed that the rows of Settings > General carry a PSSpecifier with an
+          // iconUTTypeIdentifier ("com.apple.graphic-icon.software-update") and get their icon lazily from the
+          // system, and that the theme has no icons for most of those rows. Rows are now also matched by the last
+          // part of that identifier and by the specifier id, the alias list follows the theme's real file names,
+          // icon-sized images that are not inside a row are listed too, and the report is kept up to date every
+          // few seconds (it also lists which view classes make up the screen).
+          //
+          // 0.3.2: the 0.3.1 report showed that the main Settings list (the sidebar) is SwiftUI: its icons are drawn
+          // by SwiftUI views, not by image views, so nothing above can see them. This version hooks the place the
+          // system builds a "com.apple.graphic-icon.*" icon (+[UIImage _iconForTypeIdentifier:format:scale:], only
+          // if the method has exactly the expected signature) and swaps the image there, which reaches UIKit rows
+          // and SwiftUI rows alike. If that method is not what Settings uses, the report says so and lists the
+          // icon related methods and classes it found instead. SwiftUI list cells are also probed (accessibility
+          // text, view structure) and, when their title can be read, their icon layer is replaced directly.
+          //
+          // 0.3.3: images inside search fields, navigation bars, toolbars and tab bars are left alone (the search
+          // field's magnifier had been matched to the word "Search" and got the Search row's icon).
+          //
+          // 0.3.4: the 0.3.3 report showed that the rows of the Settings sidebar (a SwiftUI list) give no text at
+          // all, not even through accessibility, but that each row's icon is a plain layer holding a CGImage. The
+          // rows of the group "Airplane Mode ... VPN" and of "General ... Wallpaper" are therefore named by their
+          // position in the list (only when the list has exactly that shape) and their icon layer is replaced.
+          // A second guarded hook covers +[UIImage ps_synchronousIconWithTypeIdentifier:] (the 0.3.3 report showed
+          // that +_iconForTypeIdentifier:format:scale: does not exist). Back-button chevrons in SwiftUI navigation
+          // bars are left alone (one had been replaced by an icon), and the report lists all methods of the
+          // IconServices classes so the real source of the sidebar icons can be found.
+          //
+          // 0.3.5: the About row no longer borrows the theme's "icon-about" (it was a guess and looked wrong).
+          // When two themes spell an icon name differently (control-center / ControlCenter), the theme higher in
+          // the list now wins. A file called exclude.txt next to themes.txt lists rows (one name per line, as
+          // shown in Settings) that keep their original icon.
+          //
+          // 0.3.6: after every respring SpringBoard writes survey.txt next to themes.txt. It only reads: LumenBoard's
+          // Config.plist and IconMap.plist (what is mapped for Calendar, Clock, YouTube and for apps that do get
+          // themed) and the folders of the themes LumenBoard has enabled (Info.plist, IconBundles, Bundles, files
+          // with calendar/clock/timer/youtube/springboard in the name). Nothing about icons is changed.
+          //
+          // 0.3.7: the survey showed that LumenBoard keeps the Clock icon stock on purpose (a live icon), that its
+          // Calendar icon is composed but not shown, and that YouTube is set to stock in LumenBoard's own overrides.
+          // To find out how SpringBoard draws Clock and Calendar, SpringBoard now notes what it asks for (names
+          // only, nothing is replaced) for about a minute and a half after every respring and writes
+          // survey-springboard.txt: the lookups that mention clock/calendar/dial/hand/date, which of them a theme
+          // has a file for in Bundles/*springboard*, and the classes and methods that draw those two icons. Theme
+          // files made only for the iPhone (name@2x~iphone.png) are also tried on the iPad, last of all.
+          //
+          // 0.3.8: the 0.3.7 survey showed that this iPadOS never asks for the Clock icon's dial, hands or dots by file
+          // name: the only Clock lookup is ClockIconNumbers60 (in the SpringBoardHome bundle) and no theme has a file by
+          // that name, so the theme's ClockIconBackgroundSquare, ClockIconHourHand and the rest are never reached. The
+          // Clock icon is drawn in code by SBHClockApplicationIconImageView. The 0.3.7 class listing also skipped
+          // SBHClockHandsImageSet (no "Icon" in its name). SpringBoard now also writes survey-clock.txt, again read-only:
+          // the methods, instance variables and properties of the classes behind the Clock (and Calendar) icon and, for
+          // the first Clock icon views on screen, their layer tree (what every layer holds, its size and its current
+          // rotation) at first layout and again after 15 and 70 seconds, so the hands can be told apart by how they
+          // move. Nothing is replaced.
+          //
+          // 0.4.0: themes the Clock icon. The 0.3.8 survey showed how SpringBoard builds it: one face image (made by the
+          // class methods makeIconImageWithImageInfo:... and iconImageWithImageInfo:...) and five layers inside the icon
+          // view (_hours, _minutes, _seconds, _hourMinuteDot, _secondDot) that are turned every second. So the enabled
+          // LumenBoard themes' ClockIconBackgroundSquare, ClockIconHourHand, ClockIconMinuteHand, ClockIconSecondHand,
+          // ClockIconBlackDot and ClockIconRedDot (Bundles/*springboard*, first theme wins) are put there: the face is
+          // drawn under the stock image's own shape, and each hand or dot replaces the image of its layer, with the
+          // layer sized from the file and turning about a pivot. Where a hand turns is guessed from its image (a hand
+          // drawn in the upper half of its canvas turns about the centre, otherwise it turns where the stock hand does);
+          // clock.txt can change a pivot or a size. clock-off switches the Clock theming off, and if SpringBoard ends twice
+          // in a row soon after it began, it switches itself off (clock-pending). survey-clock.txt logs what was used.
+          //
+          // 0.4.1: two Clock fixes, from the 0.4.0 screenshot (hands far bigger than the icon, grey square corners behind it).
+          // (1) The face was drawn with -[UIImage drawInRect:], which always paints with the normal blend mode and ignores
+          // CGContextSetBlendMode, so the stock face was laid over the theme's face and only the theme's square plate showed, in the
+          // four corners. It now uses drawInRect:blendMode:alpha: with destination-in, so the theme's face takes the stock icon's shape.
+          // (2) The hands and dots were used at their own point size (as if made for a 60 point icon), but the Parashit White pictures
+          // are drawn for a bigger canvas (their face is 256 px). Each part now keeps the size and turning point SpringBoard gave the
+          // stock layer and only gets the theme's picture, like a replaced PNG would. clock.txt "size face" sizes the parts like the
+          // theme's own face instead. survey-clock.txt says, for every part, what was used and the numbers behind it.
+
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #import <objc/runtime.h>
+
+          #define LBX_VERSION @"0.4.1"
+          #define LBX_ROOT    @"/var/jb"
+          #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
+          #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
+          #define LBX_LOG     LBX_DIR @"/log.txt"
+          #define LBX_LIST    LBX_DIR @"/themes.txt"
+          #define LBX_DISABLE LBX_DIR @"/disable"
+          #define LBX_TRACE   LBX_DIR @"/trace"
+
+          // Written to themes.txt the first time SpringBoard starts, and used when the file can't be read.
+          #define LBX_DEFAULT_LIST \
+              @"# Themes whose Bundles/ and UIImages/ folders are applied, highest priority first.\n" \
+              @"# One theme folder name per line, with or without .theme. Lines starting with # are ignored.\n" \
+              @"ayeris Settings\n" \
+              @"# Turn these on one at a time once the Settings icons work:\n" \
+              @"# Midnight Dock Black\n" \
+              @"# Midnight Square AE white 2\n" \
+              @"# Midnight UIKnob (iThemer)\n"
+
+          static NSString *gProc = @"?";
+          static dispatch_queue_t gLogQueue;
+          static NSObject *gLock;
+          static NSDictionary *gBundleIndex;  // lowercased bundle id -> { lowercased relative path -> absolute path }
+          static NSDictionary *gUIIndex;      // lowercased relative path -> absolute path, from UIImages/
+          static NSDictionary *gPrefsIndex;   // lowercased file name -> absolute path, from every Bundles/<id> that mentions "preferences"
+          static NSCache *gImageCache;        // lookup key -> UIImage or NSNull
+          static NSCache *gPathBundleCache;   // bundle folder path -> lowercased bundle id or NSNull
+          static NSMutableSet *gSeen;
+          static NSMutableDictionary *gBundleCounts;
+          static NSMutableArray *gBootLines;
+          static NSMutableArray *gHitLines;
+          static NSMutableArray *gMissLines;
+          static BOOL gBooting = YES;
+          static BOOL gActive = NO;
+          static BOOL gTrace = NO;
+          static BOOL gWatch = NO;            // SpringBoard only: note (not replace) what is asked for in the first minutes
+          static BOOL gSettings = NO;         // running inside the Settings app
+          static int gHits = 0;
+          static int gMisses = 0;
+          static __thread BOOL tBusy = NO;    // keeps our own lookups from re-entering the hooks
+          static BOOL gRowTheming = NO;       // Settings only: row icons are swapped by looking at the row's title
+          static NSDictionary *gStemByKey;    // letters+digits of an icon name -> file stem as written in the theme
+          static NSArray *gThemeRoots;        // the theme folders that were found, best (top of the list) first
+          static NSSet *gExcluded;            // letters+digits names of rows that keep their original icon
+          static NSMutableArray *gRowLines;   // one line per icon-sized image seen inside a table or list row
+          static NSMutableSet *gRowTitles;    // row titles that already have a line in gRowLines
+          static NSMutableArray *gTreeLines;  // view trees of the first few rows
+          static NSMutableArray *gOrphanLines;   // icon-sized images that are not inside a row (or have no title)
+          static NSMutableSet *gOrphanKeys;
+          static NSMutableArray *gStatsTexts;    // what kinds of views made up the screen (distinct snapshots)
+          static BOOL gDirty = NO;               // something new for the report since it was last written
+          static int gSweepCount = 0;
+          static CFAbsoluteTime gLastPersist = 0;
+          static dispatch_source_t gSweepTimer;
+          static NSMutableSet *gIconIDs;          // graphic-icon identifiers the icon hook has seen
+          static NSMutableArray *gIconLines;      // one line per identifier: what the hook did with it
+          static int gIconHookCalls = 0;
+          static int gIconHookThemed = 0;
+          static NSString *gIconHookStatus = @"not installed";
+          static NSString *gMethodText;           // icon related methods and classes found at run time
+          static NSMutableArray *gSwiftTexts;     // probes of SwiftUI list cells (distinct snapshots)
+          static UIImage *(*LBXOrigIconForType)(id, SEL, NSString *, int, double);
+          static UIImage *(*LBXOrigPSIconForType)(id, SEL, NSString *);
+
+          #pragma mark - Logging
+
+          static void LBXLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+          static void LBXLog(NSString *format, ...) {
+              va_list args;
+              va_start(args, format);
+              NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+              va_end(args);
+              if (gLock && gBooting) {
+                  @synchronized (gLock) {
+                      if (gBootLines.count < 150) [gBootLines addObject:message];
+                  }
+              }
+              if (!gLogQueue) return;
+              NSString *proc = gProc;
+              dispatch_async(gLogQueue, ^{
+                  @autoreleasepool {
+                      static NSDateFormatter *formatter;
+                      if (!formatter) {
+                          formatter = [[NSDateFormatter alloc] init];
+                          formatter.dateFormat = @"HH:mm:ss";
+                      }
+                      NSString *line = [NSString stringWithFormat:@"%@ [%@] %@\n",
+                                        [formatter stringFromDate:[NSDate date]], proc, message];
+                      NSFileManager *fm = [NSFileManager defaultManager];
+                      if (![fm fileExistsAtPath:LBX_LOG]) {
+                          [fm createFileAtPath:LBX_LOG contents:nil attributes:nil];
+                      }
+                      NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:LBX_LOG];
+                      if (!handle) return;
+                      @try {
+                          unsigned long long size = [handle seekToEndOfFile];
+                          if (size > 300000) [handle truncateFileAtOffset:0];
+                          [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                      } @catch (NSException *exception) {
+                      }
+                      [handle closeFile];
+                  }
+              });
+          }
+
+          // Called once per distinct lookup. `path` is the themed file, or nil when nothing in the themes matched.
+          static void LBXNote(NSString *kind, NSString *bundleID, NSString *name, NSString *path) {
+              NSString *key = [NSString stringWithFormat:@"%@|%@|%@", kind, bundleID, name];
+              BOOL fresh = NO;
+              @synchronized (gLock) {
+                  if (![gSeen containsObject:key] && gSeen.count < 4000) {
+                      [gSeen addObject:key];
+                      fresh = YES;
+                      gBundleCounts[bundleID] = @([gBundleCounts[bundleID] integerValue] + 1);
+                      if (path) {
+                          gHits++;
+                          if (gHitLines.count < 80) {
+                              [gHitLines addObject:[NSString stringWithFormat:@"%@ %@ / %@ -> %@", kind, bundleID, name, path.lastPathComponent]];
+                          }
+                      } else {
+                          gMisses++;
+                          BOOL related = [bundleID rangeOfString:@"preferences"].location != NSNotFound
+                                      || [bundleID rangeOfString:@"settings"].location != NSNotFound
+                                      || gBundleIndex[bundleID] != nil;
+                          if (related && gMissLines.count < 150) {
+                              [gMissLines addObject:[NSString stringWithFormat:@"%@ %@ / %@", kind, bundleID, name]];
+                          }
+                      }
+                  }
+              }
+              if (fresh && (path || gTrace)) {
+                  LBXLog(@"%@ %@ / %@ -> %@", kind, bundleID, name, path ?: @"-");
+              }
+          }
+
+          #pragma mark - Small helpers
+
+          static BOOL LBXIsDir(NSString *path) {
+              BOOL isDir = NO;
+              return [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir;
+          }
+
+          static BOOL LBXIsFile(NSString *path) {
+              BOOL isDir = NO;
+              return [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && !isDir;
+          }
+
+          static BOOL LBXIsImageExt(NSString *ext) {
+              static NSSet *exts;
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  exts = [NSSet setWithObjects:@"png", @"jpg", @"jpeg", @"gif", nil];
+              });
+              return ext.length && [exts containsObject:ext.lowercaseString];
+          }
+
+          static int LBXScreenScale(void) {
+              return (int)([UIScreen mainScreen].scale + 0.5);
+          }
+
+          static BOOL LBXIsPad(void) {
+              return [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad;
+          }
+
+          static NSString *LBXSample(NSArray *items, NSUInteger max) {
+              if (!items.count) return @"-";
+              NSUInteger n = MIN(items.count, max);
+              NSString *text = [[items subarrayWithRange:NSMakeRange(0, n)] componentsJoinedByString:@", "];
+              if (items.count > n) {
+                  text = [text stringByAppendingFormat:@" ... (+%lu more)", (unsigned long)(items.count - n)];
+              }
+              return text;
+          }
+
+          static NSString *LBXExtSummary(NSArray *items) {
+              NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+              for (NSString *item in items) {
+                  NSString *ext = item.pathExtension.lowercaseString;
+                  if (!ext.length) continue;
+                  counts[ext] = @([counts[ext] integerValue] + 1);
+              }
+              NSMutableArray *parts = [NSMutableArray array];
+              for (NSString *ext in [counts.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                  [parts addObject:[NSString stringWithFormat:@"%@ x%@", ext, counts[ext]]];
+              }
+              return parts.count ? [parts componentsJoinedByString:@", "] : @"no files";
+          }
+
+          // "Bluetooth@2x" -> "Bluetooth" with *scale = 2. Also strips ~ipad / ~iphone in either order.
+          static NSString *LBXBaseName(NSString *stem, int *scale) {
+              NSString *s = stem;
+              int found = 0;
+              for (int pass = 0; pass < 2; pass++) {
+                  if ([s hasSuffix:@"~ipad"]) {
+                      s = [s substringToIndex:s.length - 5];
+                  } else if ([s hasSuffix:@"~iphone"]) {
+                      s = [s substringToIndex:s.length - 7];
+                  }
+                  if (!found) {
+                      if ([s hasSuffix:@"@3x"]) {
+                          found = 3;
+                          s = [s substringToIndex:s.length - 3];
+                      } else if ([s hasSuffix:@"@2x"]) {
+                          found = 2;
+                          s = [s substringToIndex:s.length - 3];
+                      }
+                  }
+              }
+              if (scale) *scale = found;
+              return s;
+          }
+
+          // File names (lowercased) to try for an image called `base`, most specific first. A theme that only
+          // ships @3x still works on a @2x screen.
+          static NSArray *LBXCandidates(NSString *base, NSString *ext, int scale, BOOL pad) {
+              NSArray *suffixes = (scale >= 3) ? @[@"@3x", @"@2x", @""]
+                                : (scale == 2) ? @[@"@2x", @"@3x", @""]
+                                               : @[@"", @"@2x", @"@3x"];
+              NSMutableArray *names = [NSMutableArray array];
+              for (NSString *suffix in suffixes) {
+                  if (pad) {
+                      [names addObject:[[NSString stringWithFormat:@"%@%@~ipad.%@", base, suffix, ext] lowercaseString]];
+                  }
+                  [names addObject:[[NSString stringWithFormat:@"%@%@.%@", base, suffix, ext] lowercaseString]];
+              }
+              if (pad) {
+                  // themes made for the iPhone only (ClockIconBackgroundSquare@2x~iPhone.png), tried last of all
+                  for (NSString *suffix in suffixes) {
+                      [names addObject:[[NSString stringWithFormat:@"%@%@~iphone.%@", base, suffix, ext] lowercaseString]];
+                  }
+              }
+              return names;
+          }
+
+          static NSString *LBXLookup(NSDictionary *index, NSArray *names) {
+              for (NSString *name in names) {
+                  NSString *path = index[name];
+                  if (path) return path;
+              }
+              return nil;
+          }
+
+          #pragma mark - Theme list and index
+
+          static NSArray *LBXParseList(NSString *text) {
+              NSMutableArray *names = [NSMutableArray array];
+              for (NSString *line in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                  NSString *name = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                  if (name.length && ![name hasPrefix:@"#"]) [names addObject:name];
+              }
+              return names;
+          }
+
+          static NSArray *LBXReadList(void) {
+              NSString *text = [NSString stringWithContentsOfFile:LBX_LIST encoding:NSUTF8StringEncoding error:nil];
+              if (!text.length) text = LBX_DEFAULT_LIST;
+              return LBXParseList(text);
+          }
+
+          // Accepts "Name" or "Name.theme", whichever way the folder is named on disk.
+          static NSString *LBXResolveTheme(NSString *name) {
+              NSString *alternate = [name.pathExtension.lowercaseString isEqualToString:@"theme"]
+                  ? [name stringByDeletingPathExtension]
+                  : [name stringByAppendingPathExtension:@"theme"];
+              for (NSString *candidate in @[name, alternate]) {
+                  NSString *path = [LBX_THEMES stringByAppendingPathComponent:candidate];
+                  if (LBXIsDir(path)) return path;
+              }
+              return nil;
+          }
+
+          // Adds every file under `dir` to `index`; a file that is already there (from a better theme) is kept.
+          static NSArray *LBXIndexDirectory(NSString *dir, NSMutableDictionary *index, BOOL fileNameOnly) {
+              NSArray *subpaths = [[NSFileManager defaultManager] subpathsOfDirectoryAtPath:dir error:nil];
+              for (NSString *sub in subpaths) {
+                  NSString *absolute = [dir stringByAppendingPathComponent:sub];
+                  if (!LBXIsFile(absolute)) continue;
+                  NSString *key = (fileNameOnly ? sub.lastPathComponent : sub).lowercaseString;
+                  if (!index[key]) index[key] = absolute;
+              }
+              return subpaths;
+          }
+
+          static void LBXBuildIndex(NSArray *themeNames) {
+              NSFileManager *fm = [NSFileManager defaultManager];
+              NSMutableDictionary *bundles = [NSMutableDictionary dictionary];
+              NSMutableDictionary *ui = [NSMutableDictionary dictionary];
+              NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
+              NSMutableArray *roots = [NSMutableArray array];
+
+              for (NSString *name in themeNames) {
+                  NSString *root = LBXResolveTheme(name);
+                  if (!root) {
+                      LBXLog(@"theme '%@': not found in %@", name, LBX_THEMES);
+                      continue;
+                  }
+                  [roots addObject:root];
+                  NSArray *top = [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)];
+                  LBXLog(@"theme '%@' contains: %@", root.lastPathComponent, LBXSample(top, 20));
+
+                  NSString *bundlesDir = [root stringByAppendingPathComponent:@"Bundles"];
+                  for (NSString *bundleID in [fm contentsOfDirectoryAtPath:bundlesDir error:nil]) {
+                      NSString *dir = [bundlesDir stringByAppendingPathComponent:bundleID];
+                      if (!LBXIsDir(dir)) continue;
+                      NSString *key = bundleID.lowercaseString;
+                      NSMutableDictionary *index = bundles[key];
+                      if (!index) {
+                          index = [NSMutableDictionary dictionary];
+                          bundles[key] = index;
+                      }
+                      NSArray *files = LBXIndexDirectory(dir, index, NO);
+                      if ([key rangeOfString:@"preferences"].location != NSNotFound) {
+                          LBXIndexDirectory(dir, prefs, YES);
+                      }
+                      LBXLog(@"  Bundles/%@: %lu items (%@) e.g. %@", bundleID, (unsigned long)files.count,
+                             LBXExtSummary(files), LBXSample(files, 8));
+                  }
+
+                  NSString *uiDir = [root stringByAppendingPathComponent:@"UIImages"];
+                  if (LBXIsDir(uiDir)) {
+                      NSArray *files = LBXIndexDirectory(uiDir, ui, NO);
+                      LBXLog(@"  UIImages: %lu items (%@) e.g. %@", (unsigned long)files.count,
+                             LBXExtSummary(files), LBXSample(files, 8));
+                  }
+              }
+              gBundleIndex = bundles;
+              gUIIndex = ui;
+              gPrefsIndex = prefs;
+              gThemeRoots = roots;
+              LBXLog(@"index: %lu bundle ids, %lu UIImages files, %lu Settings file names",
+                     (unsigned long)bundles.count, (unsigned long)ui.count, (unsigned long)prefs.count);
+          }
+
+          #pragma mark - Finding out where LumenBoard keeps its settings (log only, nothing is applied from it)
+
+          static void LBXLogPlist(NSString *path) {
+              if (![path.pathExtension.lowercaseString isEqualToString:@"plist"]) return;
+              NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];
+              if (![dict isKindOfClass:[NSDictionary class]]) {
+                  LBXLog(@"  %@: not readable as a plist", path.lastPathComponent);
+                  return;
+              }
+              LBXLog(@"  %@: %lu keys", path.lastPathComponent, (unsigned long)dict.count);
+              NSUInteger shown = 0;
+              for (id key in [dict.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                  if (shown++ >= 60) {
+                      LBXLog(@"    ...");
+                      break;
+                  }
+                  id value = dict[key];
+                  if ([value isKindOfClass:[NSArray class]]) {
+                      NSArray *array = value;
+                      if (array.count <= 40) {
+                          NSMutableArray *parts = [NSMutableArray array];
+                          for (id element in array) {
+                              [parts addObject:[element isKindOfClass:[NSString class]] ? element : NSStringFromClass([element class])];
+                          }
+                          LBXLog(@"    %@ = array(%lu): %@", key, (unsigned long)array.count, [parts componentsJoinedByString:@" | "]);
+                      } else {
+                          LBXLog(@"    %@ = array(%lu)", key, (unsigned long)array.count);
+                      }
+                  } else if ([value isKindOfClass:[NSDictionary class]]) {
+                      LBXLog(@"    %@ = dict(%lu keys)", key, (unsigned long)[(NSDictionary *)value count]);
+                  } else if ([value isKindOfClass:[NSString class]] || [value isKindOfClass:[NSNumber class]]) {
+                      LBXLog(@"    %@ = %@", key, value);
+                  } else {
+                      LBXLog(@"    %@ = <%@>", key, NSStringFromClass([value class]));
+                  }
+              }
+          }
+
+          static void LBXLogLumenBoardFiles(void) {
+              NSFileManager *fm = [NSFileManager defaultManager];
+              NSArray *dirs = @[LBX_ROOT @"/var/mobile/Library/Preferences",
+                                @"/var/mobile/Library/Preferences",
+                                LBX_ROOT @"/var/mobile/Library",
+                                @"/var/mobile/Library"];
+              NSUInteger found = 0;
+              for (NSString *dir in dirs) {
+                  for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                      if ([item.lowercaseString rangeOfString:@"lumen"].location == NSNotFound) continue;
+                      found++;
+                      NSString *path = [dir stringByAppendingPathComponent:item];
+                      if (LBXIsDir(path)) {
+                          NSArray *inside = [fm contentsOfDirectoryAtPath:path error:nil];
+                          LBXLog(@"LumenBoard folder %@: %lu items: %@", path, (unsigned long)inside.count, LBXSample(inside, 15));
+                          NSUInteger plists = 0;
+                          for (NSString *name in inside) {
+                              if ([name.pathExtension.lowercaseString isEqualToString:@"plist"] && plists++ < 6) {
+                                  LBXLogPlist([path stringByAppendingPathComponent:name]);
+                              }
+                          }
+                      } else {
+                          LBXLog(@"LumenBoard file %@", path);
+                          LBXLogPlist(path);
+                      }
+                  }
+              }
+              if (!found) LBXLog(@"no LumenBoard folders or plists found in the usual places");
+          }
+
+          #pragma mark - Survey of LumenBoard's files and its enabled themes (SpringBoard, read-only)
+
+          // A short description of a property list value: strings and numbers as they are, containers by size and
+          // (to the given depth) contents.
+          static NSString *LBXPlistSummary(id value, int depth) {
+              if ([value isKindOfClass:[NSString class]]) {
+                  NSString *text = (NSString *)value;
+                  return text.length > 120 ? [[text substringToIndex:120] stringByAppendingString:@"..."] : text;
+              }
+              if ([value isKindOfClass:[NSNumber class]]) return [value description];
+              if ([value isKindOfClass:[NSData class]]) {
+                  return [NSString stringWithFormat:@"data(%lu bytes)", (unsigned long)[(NSData *)value length]];
+              }
+              if ([value isKindOfClass:[NSDate class]]) return @"date";
+              if ([value isKindOfClass:[NSArray class]]) {
+                  NSArray *array = (NSArray *)value;
+                  NSMutableArray *parts = [NSMutableArray array];
+                  for (NSUInteger i = 0; i < array.count && i < 8; i++) {
+                      [parts addObject:depth > 0 ? LBXPlistSummary(array[i], depth - 1) : NSStringFromClass([array[i] class])];
+                  }
+                  return [NSString stringWithFormat:@"array(%lu)[%@]", (unsigned long)array.count,
+                          [parts componentsJoinedByString:@" | "]];
+              }
+              if ([value isKindOfClass:[NSDictionary class]]) {
+                  NSDictionary *dict = (NSDictionary *)value;
+                  NSMutableArray *parts = [NSMutableArray array];
+                  for (id key in [dict.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                      if (parts.count >= 14) break;
+                      if (depth > 0) {
+                          [parts addObject:[NSString stringWithFormat:@"%@=%@", key, LBXPlistSummary(dict[key], depth - 1)]];
+                      } else {
+                          [parts addObject:[NSString stringWithFormat:@"%@", key]];
+                      }
+                  }
+                  return [NSString stringWithFormat:@"dict(%lu){%@}", (unsigned long)dict.count,
+                          [parts componentsJoinedByString:@"; "]];
+              }
+              return NSStringFromClass([value class]);
+          }
+
+          // Dictionary entries whose key contains one of the (lowercase) needles.
+          static void LBXAppendKeyMatches(NSMutableString *out, NSDictionary *dict, NSArray *needles, NSUInteger limit) {
+              NSUInteger shown = 0;
+              for (id key in [dict.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                  NSString *lower = [[NSString stringWithFormat:@"%@", key] lowercaseString];
+                  for (NSString *needle in needles) {
+                      if ([lower rangeOfString:needle].location != NSNotFound) {
+                          [out appendFormat:@"  %@ = %@\n", key, LBXPlistSummary(dict[key], 3)];
+                          shown++;
+                          break;
+                      }
+                  }
+                  if (shown >= limit) break;
+              }
+              if (!shown) [out appendString:@"  (none)\n"];
+          }
+
+          // Files and folders below `root` (a few levels deep) whose name contains one of the (lowercase) needles.
+          static void LBXFindFiles(NSString *root, NSString *relative, int depth, NSArray *needles, NSMutableArray *found) {
+              if (depth > 3 || found.count >= 40) return;
+              NSFileManager *fm = [NSFileManager defaultManager];
+              NSString *dir = relative.length ? [root stringByAppendingPathComponent:relative] : root;
+              for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                  NSString *rel = relative.length ? [relative stringByAppendingPathComponent:item] : item;
+                  NSString *lower = item.lowercaseString;
+                  for (NSString *needle in needles) {
+                      if ([lower rangeOfString:needle].location != NSNotFound) {
+                          [found addObject:rel];
+                          break;
+                      }
+                  }
+                  if (found.count >= 40) return;
+                  if (LBXIsDir([root stringByAppendingPathComponent:rel])) {
+                      LBXFindFiles(root, rel, depth + 1, needles, found);
+                  }
+              }
+          }
+
+          // Writes survey.txt: what LumenBoard has on record for the apps that are not themed, and what the themes
+          // it has enabled contain. Read-only.
+          static void LBXWriteSurvey(void) {
+              @try {
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSString *lumenDir = LBX_ROOT @"/var/mobile/Library/LumenBoard";
+                  NSMutableString *out = [NSMutableString stringWithFormat:@"LumenBoard Resources %@ survey (read-only, nothing is changed)\n", LBX_VERSION];
+
+                  NSDictionary *config = [NSDictionary dictionaryWithContentsOfFile:[lumenDir stringByAppendingPathComponent:@"Config.plist"]];
+                  NSDictionary *map = [NSDictionary dictionaryWithContentsOfFile:[lumenDir stringByAppendingPathComponent:@"IconMap.plist"]];
+
+                  [out appendString:@"\nCONFIG.PLIST\n"];
+                  if (!config) [out appendString:@"  (could not be read)\n"];
+                  for (id key in [config.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                      [out appendFormat:@"  %@ = %@\n", key, LBXPlistSummary(config[key], 3)];
+                  }
+
+                  id iconsValue = map[@"Icons"];
+                  NSDictionary *icons = [iconsValue isKindOfClass:[NSDictionary class]] ? iconsValue : nil;
+                  [out appendString:@"\nICONMAP.PLIST (everything except the Icons dictionary)\n"];
+                  if (!map) [out appendString:@"  (could not be read)\n"];
+                  for (id key in [map.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                      if ([key isEqual:@"Icons"]) continue;
+                      [out appendFormat:@"  %@ = %@\n", key, LBXPlistSummary(map[key], 3)];
+                  }
+                  [out appendFormat:@"\nICONMAP Icons: %lu entries\n", (unsigned long)icons.count];
+                  [out appendString:@"entries for the apps that do not get the theme icon (calendar, clock, timer, youtube):\n"];
+                  LBXAppendKeyMatches(out, icons, @[@"calendar", @"mobilecal", @"clock", @"timer", @"youtube"], 30);
+                  [out appendString:@"entries for apps that do get it, to compare (mail, notes, health):\n"];
+                  LBXAppendKeyMatches(out, icons, @[@"mobilemail", @"mobilenotes", @"health"], 10);
+                  [out appendString:@"first entries in order:\n"];
+                  NSArray *sorted = [icons.allKeys sortedArrayUsingSelector:@selector(compare:)];
+                  for (NSUInteger i = 0; i < sorted.count && i < 4; i++) {
+                      [out appendFormat:@"  %@ = %@\n", sorted[i], LBXPlistSummary(icons[sorted[i]], 3)];
+                  }
+
+                  NSArray *themeDirs = [[fm contentsOfDirectoryAtPath:LBX_THEMES error:nil] sortedArrayUsingSelector:@selector(compare:)];
+                  [out appendFormat:@"\nTHEME FOLDERS in %@ (%lu): %@\n", LBX_THEMES, (unsigned long)themeDirs.count, LBXSample(themeDirs, 40)];
+
+                  id enabledValue = config[@"EnabledThemes"];
+                  NSArray *enabled = [enabledValue isKindOfClass:[NSArray class]] ? enabledValue : @[];
+                  for (id name in enabled) {
+                      if (![name isKindOfClass:[NSString class]]) continue;
+                      NSString *root = [LBX_THEMES stringByAppendingPathComponent:name];
+                      [out appendFormat:@"\nENABLED THEME %@\n", name];
+                      if (!LBXIsDir(root)) {
+                          [out appendString:@"  folder not found\n"];
+                          continue;
+                      }
+                      NSArray *top = [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)];
+                      [out appendFormat:@"  top level (%lu): %@\n", (unsigned long)top.count, LBXSample(top, 30)];
+
+                      NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[root stringByAppendingPathComponent:@"Info.plist"]];
+                      if (info) {
+                          [out appendFormat:@"  Info.plist (%lu keys):\n", (unsigned long)info.count];
+                          NSUInteger shown = 0;
+                          for (id key in [info.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                              if (shown++ >= 40) break;
+                              [out appendFormat:@"    %@ = %@\n", key, LBXPlistSummary(info[key], 1)];
+                          }
+                      }
+                      for (NSString *folder in @[@"IconBundles", @"Bundles", @"UIImages"]) {
+                          NSString *dir = [root stringByAppendingPathComponent:folder];
+                          if (!LBXIsDir(dir)) continue;
+                          NSArray *items = [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+                          [out appendFormat:@"  %@: %lu items, e.g. %@\n", folder, (unsigned long)items.count, LBXSample(items, 12)];
+                      }
+                      NSMutableArray *found = [NSMutableArray array];
+                      LBXFindFiles(root, @"", 0, @[@"calendar", @"mobilecal", @"clock", @"timer", @"youtube", @"springboard"], found);
+                      [out appendFormat:@"  names with calendar/clock/timer/youtube/springboard in them (%lu): %@\n",
+                       (unsigned long)found.count, [found componentsJoinedByString:@", "]];
+                  }
+                  [out writeToFile:LBX_DIR @"/survey.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              } @catch (NSException *exception) {
+              }
+          }
+
+          #pragma mark - Lookups
+
+          static UIImage *LBXLoadImage(NSString *path) {
+              NSData *data = [NSData dataWithContentsOfFile:path];
+              if (!data.length) return nil;
+              NSString *file = path.lastPathComponent;
+              CGFloat scale = 1.0;
+              if ([file rangeOfString:@"@3x"].location != NSNotFound) scale = 3.0;
+              else if ([file rangeOfString:@"@2x"].location != NSNotFound) scale = 2.0;
+              return [UIImage imageWithData:data scale:scale];
+          }
+
+          // Bundles/<bundle id>/<file> for NSBundle resource lookups (image files only).
+          static NSString *LBXThemedBundlePath(NSBundle *bundle, NSString *name, NSString *ext, NSString *subdir) {
+              BOOL watching = gWatch && !gActive;
+              if (!name.length || tBusy) return nil;
+              if (!watching && (!gActive || !gBundleIndex.count)) return nil;
+              NSString *fileExt = (ext.length ? ext : name.pathExtension).lowercaseString;
+              if (!LBXIsImageExt(fileExt)) return nil;
+
+              NSString *result = nil;
+              tBusy = YES;
+              @try {
+                  NSString *bundleID = bundle.bundleIdentifier.lowercaseString;
+                  NSDictionary *index = (bundleID.length && gActive) ? gBundleIndex[bundleID] : nil;
+                  if (index || (watching && bundleID.length)) {
+                      NSString *stem = ext.length ? name : [name stringByDeletingPathExtension];
+                      if (subdir.length) stem = [subdir stringByAppendingPathComponent:stem];
+                      if (index) {
+                          int wanted = 0;
+                          NSString *base = LBXBaseName(stem, &wanted);
+                          result = LBXLookup(index, LBXCandidates(base, fileExt, wanted ? wanted : LBXScreenScale(), LBXIsPad()));
+                      }
+                      LBXNote(@"path", bundleID, [stem stringByAppendingPathExtension:fileExt], result);
+                  }
+              } @catch (NSException *exception) {
+                  result = nil;
+              }
+              tBusy = NO;
+              return result;
+          }
+
+          // Finds the bundle a file path lives in: ".../Preferences.framework/Bluetooth@2x.png" -> its bundle id
+          // and "Bluetooth@2x.png".
+          static NSString *LBXBundleIDForPath(NSString *path, NSString **relative) {
+              NSArray *parts = path.pathComponents;
+              for (NSInteger i = (NSInteger)parts.count - 2; i >= 1; i--) {
+                  NSString *ext = ((NSString *)parts[i]).pathExtension.lowercaseString;
+                  if (!([ext isEqualToString:@"framework"] || [ext isEqualToString:@"app"] ||
+                        [ext isEqualToString:@"bundle"] || [ext isEqualToString:@"appex"])) {
+                      continue;
+                  }
+                  NSString *dir = [NSString pathWithComponents:[parts subarrayWithRange:NSMakeRange(0, (NSUInteger)i + 1)]];
+                  NSString *bundleID = nil;
+                  id cached = [gPathBundleCache objectForKey:dir];
+                  if (cached) {
+                      bundleID = (cached == [NSNull null]) ? nil : cached;
+                  } else {
+                      bundleID = [NSBundle bundleWithPath:dir].bundleIdentifier.lowercaseString;
+                      [gPathBundleCache setObject:(bundleID ?: (id)[NSNull null]) forKey:dir];
+                  }
+                  if (relative) {
+                      *relative = [NSString pathWithComponents:
+                                   [parts subarrayWithRange:NSMakeRange((NSUInteger)i + 1, parts.count - (NSUInteger)i - 1)]];
+                  }
+                  return bundleID;
+              }
+              return nil;
+          }
+
+          // +imageWithContentsOfFile: for a file inside a bundle that a theme has a Bundles/<id> folder for.
+          static UIImage *LBXThemedFileImage(NSString *path) {
+              if (!gActive || !gBundleIndex.count || tBusy || path.length < 6) return nil;
+              NSString *ext = path.pathExtension.lowercaseString;
+              if (!LBXIsImageExt(ext)) return nil;
+
+              UIImage *image = nil;
+              tBusy = YES;
+              @try {
+                  id cached = [gImageCache objectForKey:path];
+                  if (cached) {
+                      image = (cached == [NSNull null]) ? nil : cached;
+                  } else {
+                      NSString *relative = nil;
+                      NSString *bundleID = LBXBundleIDForPath(path, &relative);
+                      NSDictionary *index = bundleID.length ? gBundleIndex[bundleID] : nil;
+                      NSString *themed = nil;
+                      if (index && relative.length) {
+                          int wanted = 0;
+                          NSString *base = LBXBaseName([relative stringByDeletingPathExtension], &wanted);
+                          themed = LBXLookup(index, LBXCandidates(base, ext, wanted ? wanted : LBXScreenScale(), LBXIsPad()));
+                      }
+                      image = themed ? LBXLoadImage(themed) : nil;
+                      [gImageCache setObject:(image ?: (id)[NSNull null]) forKey:path];
+                      if (index || gTrace) {
+                          LBXNote(@"file", bundleID ?: @"?", relative ?: path.lastPathComponent, image ? themed : nil);
+                      }
+                  }
+              } @catch (NSException *exception) {
+                  image = nil;
+              }
+              tBusy = NO;
+              return image;
+          }
+
+          // Where to look for an image called `name` in bundle `bundleID`.
+          static NSString *LBXImagePath(NSString *bundleID, NSString *name, int scale, BOOL pad) {
+              NSString *ext = name.pathExtension.lowercaseString;
+              NSString *stem = name;
+              if (LBXIsImageExt(ext)) {
+                  stem = [name stringByDeletingPathExtension];
+              } else {
+                  ext = @"png";
+              }
+              NSArray *names = LBXCandidates(LBXBaseName(stem, NULL), ext, scale, pad);
+
+              NSString *path = bundleID.length ? LBXLookup(gBundleIndex[bundleID], names) : nil;
+              // Inside Settings, also accept a Settings icon from any of the theme's preferences folders by name.
+              if (!path && gSettings && gPrefsIndex.count) path = LBXLookup(gPrefsIndex, names);
+              // UIImages/ only applies to Apple's own bundles, so app images with common names are left alone.
+              if (!path && gUIIndex.count && [bundleID hasPrefix:@"com.apple."]) path = LBXLookup(gUIIndex, names);
+              return path;
+          }
+
+          static UIImage *LBXThemedImage(NSBundle *bundle, NSString *name, UITraitCollection *traits) {
+              if ((!gActive && !gTrace && !gWatch) || !name.length || tBusy) return nil;
+              NSBundle *source = bundle ?: [NSBundle mainBundle];
+              NSString *bundleID = source.bundleIdentifier.lowercaseString ?: @"";
+              BOOL relevant = gBundleIndex[bundleID] != nil || gSettings ||
+                              (gUIIndex.count && [bundleID hasPrefix:@"com.apple."]);
+              if (!relevant && !gTrace && !gWatch) return nil;
+
+              UIImage *image = nil;
+              tBusy = YES;
+              @try {
+                  int scale = traits.displayScale > 0 ? (int)(traits.displayScale + 0.5) : LBXScreenScale();
+                  BOOL pad = LBXIsPad();
+                  NSString *key = [NSString stringWithFormat:@"%@|%@|%d|%d", bundleID, name, scale, pad];
+                  id cached = [gImageCache objectForKey:key];
+                  if (cached) {
+                      image = (cached == [NSNull null]) ? nil : cached;
+                  } else {
+                      NSString *path = gActive ? LBXImagePath(bundleID, name, scale, pad) : nil;
+                      image = path ? LBXLoadImage(path) : nil;
+                      [gImageCache setObject:(image ?: (id)[NSNull null]) forKey:key];
+                      LBXNote(@"image", bundleID, name, image ? path : nil);
+                  }
+              } @catch (NSException *exception) {
+                  image = nil;
+              }
+              tBusy = NO;
+              return image;
+          }
+
+          #pragma mark - Row icons (the Settings rows do not ask for their icons by name on this iOS)
+
+          // Letters and digits only, lowercased: "Wi-Fi" -> "wifi", "Display & Brightness" -> "displaybrightness".
+          static NSString *LBXAlnum(NSString *text) {
+              NSString *lower = text.lowercaseString;
+              NSMutableString *out = [NSMutableString stringWithCapacity:lower.length];
+              for (NSUInteger i = 0; i < lower.length; i++) {
+                  unichar c = [lower characterAtIndex:i];
+                  if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')) [out appendFormat:@"%C", c];
+              }
+              return out;
+          }
+
+          // Rows listed in exclude.txt (one name per line, as shown in Settings) keep their original icon.
+          static void LBXReadExclusions(void) {
+              NSString *text = [NSString stringWithContentsOfFile:LBX_DIR @"/exclude.txt" encoding:NSUTF8StringEncoding error:nil];
+              NSMutableSet *set = [NSMutableSet set];
+              for (NSString *line in LBXParseList(text ? text : @"")) {
+                  NSString *key = LBXAlnum(line);
+                  if (key.length) [set addObject:key];
+              }
+              gExcluded = set;
+          }
+
+          static BOOL LBXIsExcluded(NSString *key) {
+              return key.length > 0 && [gExcluded containsObject:key];
+          }
+
+          // "com.apple.graphic-icon.display-and-brightness" -> "displaybrightness" (same shape as a title's key).
+          static NSString *LBXIconNameKey(NSString *identifier) {
+              NSString *last = [[identifier componentsSeparatedByString:@"."] lastObject];
+              last = [last stringByReplacingOccurrencesOfString:@"-and-" withString:@"-"];
+              return LBXAlnum(last);
+          }
+
+          // Which listed theme a file belongs to (0 = the top of the list), or NSNotFound.
+          static NSUInteger LBXThemeRank(NSString *path) {
+              for (NSUInteger i = 0; i < gThemeRoots.count; i++) {
+                  if ([path hasPrefix:[gThemeRoots[i] stringByAppendingString:@"/"]]) return i;
+              }
+              return NSNotFound;
+          }
+
+          // Every icon name in the theme's Settings folders, once: "wifi@3x.png" -> "wifi". When two spellings
+          // of the same name exist ("control-center", "ControlCenter"), the one from the better theme is kept.
+          static void LBXBuildStemTable(void) {
+              NSMutableDictionary *table = [NSMutableDictionary dictionary];
+              NSMutableDictionary *rankByKey = [NSMutableDictionary dictionary];
+              for (NSString *fileName in gPrefsIndex) {
+                  if (!LBXIsImageExt(fileName.pathExtension)) continue;
+                  NSString *stem = LBXBaseName([fileName stringByDeletingPathExtension], NULL);
+                  if (!stem.length || [stem rangeOfString:@"@"].location != NSNotFound) continue;
+                  NSString *key = LBXAlnum(stem);
+                  if (!key.length) continue;
+                  NSUInteger rank = LBXThemeRank(gPrefsIndex[fileName]);
+                  if (!table[key] || rank < [rankByKey[key] unsignedIntegerValue]) {
+                      table[key] = stem;
+                      rankByKey[key] = @(rank);
+                  }
+              }
+              gStemByKey = table;
+          }
+
+          // Names the current Settings uses for rows that the theme (made for an older iOS) calls something else.
+          // Both sides are letters+digits only; the right side has to be an icon the theme really has.
+          static NSDictionary *LBXAliases(void) {
+              static NSDictionary *aliases;
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  aliases = @{
+                      @"airplanemode":          @[@"airplane"],
+                      @"battery":               @[@"batteryusage"],
+                      @"displaybrightness":     @[@"display"],
+                      @"displayandbrightness":  @[@"display"],
+                      @"homescreenapplibrary":  @[@"springboard"],
+                      @"homescreen":            @[@"springboard"],
+                      @"faceidpasscode":        @[@"touchid", @"passcode"],
+                      @"touchidpasscode":       @[@"touchid", @"passcode"],
+                      @"privacysecurity":       @[@"privacy"],
+                      @"soundshaptics":         @[@"sounds", @"sound"],
+                      @"sirisearch":            @[@"siri"],
+                      @"appleintelligencesiri": @[@"siri"],
+                      @"notifications":         @[@"notificationcenter"],
+                      @"focus":                 @[@"dnd"],
+                      @"donotdisturb":          @[@"dnd"],
+                      @"mobiledata":            @[@"cellulardata", @"carrier", @"carriersettings"],
+                      @"cellular":              @[@"cellulardata", @"carrier", @"carriersettings"],
+                      @"mobileservice":         @[@"cellulardata", @"carrier", @"carriersettings"],
+                      @"personalhotspot":       @[@"hotspot"],
+                      @"walletapplepay":        @[@"wallet"],
+                      @"emergencysos":          @[@"sos"],
+                      @"exposurenotifications": @[@"exposurenotification"],
+                      @"tv":                    @[@"tvapp"],
+                      @"videos":                @[@"video"],
+                      @"findmyiphone":          @[@"findmy", @"fmip"],
+                      @"applemusic":            @[@"mediaapplemusic", @"music"]
+                  };
+              });
+              return aliases;
+          }
+
+          // The theme's icon stem for one name: the name itself, or one of its aliases.
+          static NSString *LBXStemForKey(NSString *key) {
+              NSString *hit = gStemByKey[key];
+              if (hit) return hit;
+              for (NSString *alt in LBXAliases()[key]) {
+                  hit = gStemByKey[alt];
+                  if (hit) return hit;
+              }
+              return nil;
+          }
+
+          // The name contains an icon name ("Siri & Search" contains "siri"): leftmost wins, then longest.
+          static NSString *LBXContainedStem(NSString *key) {
+              NSString *hit = nil;
+              NSUInteger bestPos = NSNotFound;
+              NSUInteger bestLen = 0;
+              for (NSString *stemKey in gStemByKey) {
+                  if (stemKey.length < 4) continue;
+                  NSRange range = [key rangeOfString:stemKey];
+                  if (range.location == NSNotFound) continue;
+                  if (range.location < bestPos || (range.location == bestPos && stemKey.length > bestLen)) {
+                      bestPos = range.location;
+                      bestLen = stemKey.length;
+                      hit = gStemByKey[stemKey];
+                  }
+              }
+              return hit;
+          }
+
+          // The theme's icon stem for a row, from its names (best first), or nil.
+          static NSString *LBXMatchStem(NSArray *keys, BOOL allowContains) {
+              for (NSString *key in keys) {
+                  if (LBXIsExcluded(key)) return nil;
+              }
+              for (NSString *key in keys) {
+                  if (key.length < 2) continue;
+                  NSString *hit = LBXStemForKey(key);
+                  if (hit) return hit;
+              }
+              return (allowContains && keys.count) ? LBXContainedStem(keys[0]) : nil;
+          }
+
+          // The table or collection cell an image view sits in (a few levels up at most).
+          static UIView *LBXRowCell(UIView *view) {
+              UIView *candidate = view.superview;
+              for (int level = 0; candidate && level < 8; level++) {
+                  if ([candidate isKindOfClass:[UITableViewCell class]] ||
+                      [candidate isKindOfClass:[UICollectionViewCell class]]) {
+                      return candidate;
+                  }
+                  if ([candidate isKindOfClass:[UIScrollView class]]) break;
+                  candidate = candidate.superview;
+              }
+              return nil;
+          }
+
+          static void LBXCollectLabels(UIView *view, NSMutableArray *labels, int depth) {
+              if (depth > 6 || labels.count >= 8) return;
+              for (UIView *sub in view.subviews) {
+                  if ([sub isKindOfClass:[UILabel class]] && ((UILabel *)sub).text.length) [labels addObject:sub];
+                  LBXCollectLabels(sub, labels, depth + 1);
+              }
+          }
+
+          // For an icon that is not inside a table or collection cell: the closest container (a few levels up)
+          // that holds some text, so it can still be matched by that text.
+          static UIView *LBXLabelledAncestor(UIView *view) {
+              UIView *candidate = view.superview;
+              for (int level = 0; candidate && level < 4; level++) {
+                  if ([candidate isKindOfClass:[UIScrollView class]]) break;
+                  NSMutableArray *labels = [NSMutableArray array];
+                  LBXCollectLabels(candidate, labels, 0);
+                  if (labels.count) return candidate;
+                  candidate = candidate.superview;
+              }
+              return nil;
+          }
+
+          // Search fields, navigation bars, toolbars and tab bars hold small images (a magnifier, a back chevron)
+          // that are not row icons, whatever text sits next to them. SwiftUI hides some of them behind classes of
+          // its own, so the class names are checked as well.
+          static BOOL LBXInChrome(UIView *view) {
+              UIView *node = view.superview;
+              for (int level = 0; node && level < 10; level++) {
+                  if ([node isKindOfClass:[UITextField class]] || [node isKindOfClass:[UISearchBar class]] ||
+                      [node isKindOfClass:[UINavigationBar class]] || [node isKindOfClass:[UIToolbar class]] ||
+                      [node isKindOfClass:[UITabBar class]]) {
+                      return YES;
+                  }
+                  NSString *name = NSStringFromClass([node class]);
+                  if ([name rangeOfString:@"NavigationBar"].location != NSNotFound ||
+                      [name rangeOfString:@"BarButton"].location != NSNotFound ||
+                      [name rangeOfString:@"SearchBar"].location != NSNotFound ||
+                      [name rangeOfString:@"Toolbar"].location != NSNotFound ||
+                      [name rangeOfString:@"TabBar"].location != NSNotFound) {
+                      return YES;
+                  }
+                  node = node.superview;
+              }
+              return NO;
+          }
+
+          // The row's title: the text farthest to the left (a value like "On" sits to the right of it).
+          static NSString *LBXRowTitle(UIView *cell) {
+              NSMutableArray *labels = [NSMutableArray array];
+              LBXCollectLabels(cell, labels, 0);
+              UILabel *best = nil;
+              CGFloat bestX = CGFLOAT_MAX;
+              for (UILabel *label in labels) {
+                  CGFloat x = [label convertRect:label.bounds toView:cell].origin.x;
+                  if (!best || x < bestX - 0.5) {
+                      best = label;
+                      bestX = x;
+                  }
+              }
+              return best.text;
+          }
+
+          // Names to try for a row, best first: its title, then the last part of its graphic-icon id
+          // ("com.apple.graphic-icon.airplane-mode" -> "airplanemode"), then its specifier id.
+          static NSArray *LBXRowKeys(UIView *cell, NSString *title) {
+              NSMutableArray *keys = [NSMutableArray array];
+              NSString *titleKey = LBXAlnum(title);
+              if (titleKey.length) [keys addObject:titleKey];
+              @try {
+                  if ([cell respondsToSelector:NSSelectorFromString(@"specifier")]) {
+                      id spec = [cell valueForKey:@"specifier"];
+                      id props = spec ? [spec valueForKey:@"properties"] : nil;
+                      if ([props isKindOfClass:[NSDictionary class]]) {
+                          NSDictionary *dict = (NSDictionary *)props;
+                          id icon = dict[@"iconUTTypeIdentifier"];
+                          if ([icon isKindOfClass:[NSString class]]) {
+                              NSString *iconKey = LBXIconNameKey((NSString *)icon);
+                              if (iconKey.length && ![keys containsObject:iconKey]) [keys addObject:iconKey];
+                          }
+                          id ident = dict[@"id"];
+                          if ([ident isKindOfClass:[NSString class]]) {
+                              NSString *idKey = LBXAlnum((NSString *)ident);
+                              if (idKey.length && ![keys containsObject:idKey]) [keys addObject:idKey];
+                          }
+                      }
+                  }
+              } @catch (NSException *exception) {
+              }
+              return keys;
+          }
+
+          // Settings rows (PSTableCell) carry a PSSpecifier; its id and property names say which row this is.
+          static NSString *LBXSpecInfo(UIView *cell) {
+              @try {
+                  if (![cell respondsToSelector:NSSelectorFromString(@"specifier")]) return @"no specifier";
+                  id spec = [cell valueForKey:@"specifier"];
+                  if (!spec) return @"specifier is nil";
+                  id ident = [spec respondsToSelector:NSSelectorFromString(@"identifier")] ? [spec valueForKey:@"identifier"] : nil;
+                  id props = [spec respondsToSelector:NSSelectorFromString(@"properties")] ? [spec valueForKey:@"properties"] : nil;
+                  NSMutableArray *parts = [NSMutableArray array];
+                  if ([props isKindOfClass:[NSDictionary class]]) {
+                      NSDictionary *dict = (NSDictionary *)props;
+                      for (id key in [dict.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                          if (parts.count >= 14) break;
+                          id value = dict[key];
+                          NSString *shown;
+                          if ([value isKindOfClass:[NSString class]]) {
+                              NSString *text = (NSString *)value;
+                              shown = text.length > 60 ? [[text substringToIndex:60] stringByAppendingString:@"..."] : text;
+                          } else if ([value isKindOfClass:[NSNumber class]]) {
+                              shown = [value description];
+                          } else if ([value isKindOfClass:[UIImage class]]) {
+                              shown = [NSString stringWithFormat:@"image %@", [value description]];
+                          } else {
+                              shown = NSStringFromClass([value class]);
+                          }
+                          [parts addObject:[NSString stringWithFormat:@"%@=%@", key, shown]];
+                      }
+                  }
+                  return [NSString stringWithFormat:@"spec id=%@ {%@}", ident, [parts componentsJoinedByString:@"; "]];
+              } @catch (NSException *exception) {
+                  return @"spec unreadable";
+              }
+          }
+
+          static void LBXTreeDump(UIView *view, int depth, NSMutableString *out, int *budget) {
+              if (!view || depth > 6 || *budget <= 0) return;
+              (*budget)--;
+              for (int i = 0; i < depth; i++) [out appendString:@"  "];
+              [out appendFormat:@"%@ %@", NSStringFromClass([view class]), NSStringFromCGRect(view.frame)];
+              if ([view isKindOfClass:[UILabel class]]) {
+                  [out appendFormat:@" text=%@", ((UILabel *)view).text];
+              } else if ([view isKindOfClass:[UIImageView class]]) {
+                  [out appendFormat:@" image=%@", ((UIImageView *)view).image];
+              }
+              [out appendString:@"\n"];
+              for (UIView *sub in view.subviews) LBXTreeDump(sub, depth + 1, out, budget);
+          }
+
+          // Remembers what a row's icon looked like and what was done about it (goes into the report).
+          static void LBXRecordRow(UIImageView *view, UIView *cell, NSString *title, NSArray *keys, UIImage *image,
+                                   NSString *stem, NSString *path, BOOL replaced) {
+              LBXNote(@"row", @"settings", title, replaced ? path : nil);
+              BOOL wantTree = NO;
+              @synchronized (gLock) {
+                  if ([gRowTitles containsObject:title] || gRowLines.count >= 150) return;
+                  [gRowTitles addObject:title];
+                  wantTree = gTreeLines.count < 3;
+              }
+              NSString *desc = [[image description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+              if (desc.length > 130) desc = [desc substringToIndex:130];
+              NSString *result;
+              if (replaced) {
+                  result = [NSString stringWithFormat:@"themed with %@", path.lastPathComponent];
+              } else if (stem) {
+                  result = [NSString stringWithFormat:@"matched '%@' but the file could not be used", stem];
+              } else {
+                  result = @"no icon with this name in the theme";
+              }
+              NSString *line = [NSString stringWithFormat:@"%@ | %@ | keys %@ | %@ | %.0fx%.0f@%.0fx | %@ in %@ | %@",
+                                title, result, [keys componentsJoinedByString:@","], desc,
+                                image.size.width, image.size.height, image.scale,
+                                NSStringFromClass([view class]), NSStringFromClass([cell class]), LBXSpecInfo(cell)];
+              NSString *tree = nil;
+              if (wantTree) {
+                  NSMutableString *dump = [NSMutableString stringWithFormat:@"row '%@':\n", title];
+                  int budget = 40;
+                  LBXTreeDump(cell, 0, dump, &budget);
+                  tree = dump;
+              }
+              @synchronized (gLock) {
+                  [gRowLines addObject:line];
+                  if (tree && gTreeLines.count < 3) [gTreeLines addObject:tree];
+                  gDirty = YES;
+              }
+          }
+
+          // An icon-sized image that is not inside a row, or whose row has no title: where it sits in the view tree.
+          static void LBXRecordOrphan(UIImageView *view, UIImage *image) {
+              NSMutableString *chain = [NSMutableString string];
+              UIView *node = view;
+              for (int i = 0; node && i < 9; i++) {
+                  [chain appendFormat:@"%@%@", i ? @" < " : @"", NSStringFromClass([node class])];
+                  node = node.superview;
+              }
+              NSString *key = [NSString stringWithFormat:@"%@|%.0fx%.0f", chain, image.size.width, image.size.height];
+              @synchronized (gLock) {
+                  if ([gOrphanKeys containsObject:key] || gOrphanLines.count >= 60) return;
+                  [gOrphanKeys addObject:key];
+              }
+              NSString *desc = [[image description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+              if (desc.length > 110) desc = [desc substringToIndex:110];
+              NSString *line = [NSString stringWithFormat:@"%@ | %@ | %.0fx%.0f | window frame %@", chain, desc,
+                                image.size.width, image.size.height,
+                                NSStringFromCGRect([view convertRect:view.bounds toView:nil])];
+              @synchronized (gLock) {
+                  [gOrphanLines addObject:line];
+                  gDirty = YES;
+              }
+          }
+
+          // The theme's icon, drawn at the given point size and scale so the layout around it stays as it was.
+          static UIImage *LBXFittedImageForSize(NSString *path, CGSize size, CGFloat scale) {
+              NSString *key = [NSString stringWithFormat:@"row|%@|%.0fx%.0f|%.0f", path, size.width, size.height, scale];
+              id cached = [gImageCache objectForKey:key];
+              if (cached) return (cached == [NSNull null]) ? nil : cached;
+
+              UIImage *loaded = LBXLoadImage(path);
+              UIImage *fitted = nil;
+              if (loaded && size.width > 0 && size.height > 0) {
+                  if (fabs(loaded.size.width - size.width) < 0.5 && fabs(loaded.size.height - size.height) < 0.5) {
+                      fitted = loaded;
+                  } else {
+                      UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+                      format.scale = scale > 0 ? scale : 1.0;
+                      format.opaque = NO;
+                      UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+                      fitted = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                          [loaded drawInRect:CGRectMake(0, 0, size.width, size.height)];
+                      }];
+                  }
+                  fitted = [fitted imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+              }
+              [gImageCache setObject:(fitted ?: (id)[NSNull null]) forKey:key];
+              return fitted;
+          }
+
+          static UIImage *LBXFittedImage(NSString *path, UIImage *original) {
+              return LBXFittedImageForSize(path, original.size, original.scale);
+          }
+
+          // Called for every image an image view gets. Returns the theme's icon when the image view is the icon
+          // of a row whose names match an icon in the theme, otherwise nil.
+          static UIImage *LBXThemedRowImage(UIImageView *view, UIImage *image) {
+              if (!gRowTheming || !image || tBusy) return nil;
+              UIImage *result = nil;
+              tBusy = YES;
+              @try {
+                  CGSize size = image.size;
+                  CGFloat longest = MAX(size.width, size.height);
+                  if (longest >= 16 && longest <= 64) {
+                      UIView *cell = LBXRowCell(view);
+                      BOOL realCell = (cell != nil);
+                      if (!cell && !LBXInChrome(view)) cell = LBXLabelledAncestor(view);
+                      if (!cell) {
+                          LBXRecordOrphan(view, image);
+                      } else {
+                          CGRect frame = [view convertRect:view.bounds toView:cell];
+                          BOOL leading = frame.size.width <= 0 || frame.origin.x < cell.bounds.size.width * 0.35;
+                          NSString *title = leading ? LBXRowTitle(cell) : nil;
+                          if (title.length) {
+                              NSArray *keys = LBXRowKeys(cell, title);
+                              NSString *stem = LBXMatchStem(keys, realCell);
+                              NSString *path = stem ? LBXImagePath(@"", stem, LBXScreenScale(), LBXIsPad()) : nil;
+                              if (path) result = LBXFittedImage(path, image);
+                              LBXRecordRow(view, cell, title, keys, image, stem, path, result != nil);
+                          } else if (leading) {
+                              LBXRecordOrphan(view, image);
+                          }
+                      }
+                  }
+              } @catch (NSException *exception) {
+                  result = nil;
+              }
+              tBusy = NO;
+              return result;
+          }
+
+          // ---- the place where the system builds its graphic icons ------------------------------------
+
+          // Called with the identifier ("com.apple.graphic-icon.wifi") and the icon the system built for it.
+          // Returns the theme's icon, drawn at the same size, or nil.
+          static UIImage *LBXThemedGraphicIcon(NSString *identifier, UIImage *original) {
+              if (!gRowTheming || !original || ![identifier isKindOfClass:[NSString class]] || !identifier.length || tBusy) {
+                  return nil;
+              }
+              UIImage *result = nil;
+              tBusy = YES;
+              @try {
+                  NSString *iconKey = LBXIconNameKey(identifier);
+                  NSString *stem = LBXIsExcluded(iconKey) ? nil : LBXStemForKey(iconKey);
+                  NSString *path = stem ? LBXImagePath(@"", stem, LBXScreenScale(), LBXIsPad()) : nil;
+                  if (path) result = LBXFittedImage(path, original);
+                  NSString *what = result ? [NSString stringWithFormat:@"themed with %@", path.lastPathComponent]
+                                          : (stem ? @"matched a name but the file could not be used" : @"no icon with this name in the theme");
+                  @synchronized (gLock) {
+                      gIconHookCalls++;
+                      if (result) gIconHookThemed++;
+                      if (gIconLines.count < 150 && ![gIconIDs containsObject:identifier]) {
+                          [gIconIDs addObject:identifier];
+                          [gIconLines addObject:[NSString stringWithFormat:@"%@ | %@ | %.0fx%.0f@%.0fx", identifier, what,
+                                                 original.size.width, original.size.height, original.scale]];
+                          gDirty = YES;
+                      }
+                  }
+              } @catch (NSException *exception) {
+                  result = nil;
+              }
+              tBusy = NO;
+              return result;
+          }
+
+          static UIImage *LBXIconForTypeHook(id receiver, SEL command, NSString *identifier, int format, double scale) {
+              UIImage *original = LBXOrigIconForType(receiver, command, identifier, format, scale);
+              UIImage *themed = LBXThemedGraphicIcon(identifier, original);
+              return themed ?: original;
+          }
+
+          static UIImage *LBXPSIconForTypeHook(id receiver, SEL command, NSString *identifier) {
+              UIImage *original = LBXOrigPSIconForType(receiver, command, identifier);
+              UIImage *themed = LBXThemedGraphicIcon(identifier, original);
+              return themed ?: original;
+          }
+
+          // The class method with that name and exactly that type encoding, or NULL (with the reason in `why`).
+          static Method LBXCheckedClassMethod(Class cls, NSString *name, const char *expected, NSString **why) {
+              SEL selector = NSSelectorFromString(name);
+              Method method = class_getClassMethod(cls, selector);
+              if (!method) {
+                  *why = [NSString stringWithFormat:@"no +%@", name];
+                  return NULL;
+              }
+              const char *raw = method_getTypeEncoding(method);
+              if (!raw || strcmp(raw, expected) != 0) {
+                  *why = [NSString stringWithFormat:@"+%@ has type encoding %s (expected %s), not hooked", name, raw ? raw : "(none)", expected];
+                  return NULL;
+              }
+              if (class_getClassMethod(class_getSuperclass(cls), selector) == method) {
+                  *why = [NSString stringWithFormat:@"+%@ is inherited, not hooked", name];
+                  return NULL;
+              }
+              return method;
+          }
+
+          // Hooks, by hand and only when the signature is exactly the expected one:
+          //   +[UIImage _iconForTypeIdentifier:format:scale:]   (does not exist on iPadOS 18.7.1)
+          //   +[UIImage ps_synchronousIconWithTypeIdentifier:]  (Settings' own helper)
+          static void LBXInstallIconHook(void) {
+              @try {
+                  NSMutableArray *notes = [NSMutableArray array];
+                  NSString *why = nil;
+                  Class cls = [UIImage class];
+
+                  Method method = LBXCheckedClassMethod(cls, @"_iconForTypeIdentifier:format:scale:", "@40@0:8@16i24d32", &why);
+                  if (method) {
+                      LBXOrigIconForType = (UIImage *(*)(id, SEL, NSString *, int, double))method_getImplementation(method);
+                      method_setImplementation(method, (IMP)LBXIconForTypeHook);
+                      [notes addObject:@"hooked +_iconForTypeIdentifier:format:scale:"];
+                  } else {
+                      [notes addObject:why ? why : @"+_iconForTypeIdentifier:format:scale: not hooked"];
+                  }
+
+                  why = nil;
+                  method = LBXCheckedClassMethod(cls, @"ps_synchronousIconWithTypeIdentifier:", "@24@0:8@16", &why);
+                  if (method) {
+                      LBXOrigPSIconForType = (UIImage *(*)(id, SEL, NSString *))method_getImplementation(method);
+                      method_setImplementation(method, (IMP)LBXPSIconForTypeHook);
+                      [notes addObject:@"hooked +ps_synchronousIconWithTypeIdentifier:"];
+                  } else {
+                      [notes addObject:why ? why : @"+ps_synchronousIconWithTypeIdentifier: not hooked"];
+                  }
+                  gIconHookStatus = [notes componentsJoinedByString:@"; "];
+              } @catch (NSException *exception) {
+                  gIconHookStatus = @"installing the icon hooks failed";
+              }
+          }
+
+          // ---- finding out how the icons are made (names and signatures only) --------------------------
+
+          static void LBXAppendIconMethods(NSMutableString *out, Class cls, NSString *label, BOOL meta) {
+              if (!cls) {
+                  [out appendFormat:@"%@: class not loaded\n", label];
+                  return;
+              }
+              unsigned int count = 0;
+              Method *methods = class_copyMethodList(meta ? object_getClass(cls) : cls, &count);
+              NSMutableArray *lines = [NSMutableArray array];
+              for (unsigned int i = 0; i < count; i++) {
+                  NSString *name = NSStringFromSelector(method_getName(methods[i]));
+                  if ([name rangeOfString:@"icon" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+                  const char *encoding = method_getTypeEncoding(methods[i]);
+                  [lines addObject:[NSString stringWithFormat:@"%@%@  %s", meta ? @"+" : @"-", name, encoding ? encoding : ""]];
+              }
+              free(methods);
+              [lines sortUsingSelector:@selector(compare:)];
+              [out appendFormat:@"%@ (%lu):\n", label, (unsigned long)lines.count];
+              for (NSUInteger i = 0; i < lines.count && i < 40; i++) [out appendFormat:@"  %@\n", lines[i]];
+          }
+
+          static void LBXAppendAllMethods(NSMutableString *out, Class cls, NSString *label, BOOL meta, NSUInteger limit) {
+              if (!cls) {
+                  [out appendFormat:@"%@: class not loaded\n", label];
+                  return;
+              }
+              unsigned int count = 0;
+              Method *methods = class_copyMethodList(meta ? object_getClass(cls) : cls, &count);
+              NSMutableArray *lines = [NSMutableArray array];
+              for (unsigned int i = 0; i < count; i++) {
+                  const char *encoding = method_getTypeEncoding(methods[i]);
+                  [lines addObject:[NSString stringWithFormat:@"%@%@  %s", meta ? @"+" : @"-",
+                                    NSStringFromSelector(method_getName(methods[i])), encoding ? encoding : ""]];
+              }
+              free(methods);
+              [lines sortUsingSelector:@selector(compare:)];
+              [out appendFormat:@"%@ (%lu methods, first %lu):\n", label, (unsigned long)lines.count,
+               (unsigned long)MIN(limit, lines.count)];
+              for (NSUInteger i = 0; i < lines.count && i < limit; i++) [out appendFormat:@"  %@\n", lines[i]];
+          }
+
+          static NSString *LBXIconMethodListing(void) {
+              NSMutableString *out = [NSMutableString string];
+              LBXAppendIconMethods(out, [UIImage class], @"UIImage class methods", YES);
+              LBXAppendIconMethods(out, [UIImage class], @"UIImage instance methods", NO);
+              LBXAppendIconMethods(out, NSClassFromString(@"ISIcon"), @"ISIcon instance methods", NO);
+              LBXAppendIconMethods(out, NSClassFromString(@"ISImage"), @"ISImage instance methods", NO);
+              LBXAppendAllMethods(out, NSClassFromString(@"ISIcon"), @"ISIcon instance methods (all)", NO, 90);
+              LBXAppendAllMethods(out, NSClassFromString(@"ISConcreteIcon"), @"ISConcreteIcon instance methods (all)", NO, 60);
+              LBXAppendAllMethods(out, NSClassFromString(@"ISTypeIcon"), @"ISTypeIcon instance methods (all)", NO, 40);
+              LBXAppendAllMethods(out, NSClassFromString(@"ISImage"), @"ISImage instance methods (all)", NO, 70);
+              LBXAppendIconMethods(out, NSClassFromString(@"PSSpecifier"), @"PSSpecifier instance methods", NO);
+              LBXAppendIconMethods(out, NSClassFromString(@"PSTableCell"), @"PSTableCell instance methods", NO);
+              LBXAppendIconMethods(out, NSClassFromString(@"PSListController"), @"PSListController instance methods", NO);
+
+              unsigned int count = 0;
+              Class *classes = objc_copyClassList(&count);
+              NSMutableArray *names = [NSMutableArray array];
+              for (unsigned int i = 0; i < count; i++) {
+                  NSString *name = [NSString stringWithUTF8String:class_getName(classes[i])];
+                  if (!name || [name rangeOfString:@"Icon" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+                  if ([name hasPrefix:@"PS"] || [name hasPrefix:@"IS"] ||
+                      [name rangeOfString:@"Settings"].location != NSNotFound ||
+                      [name rangeOfString:@"Preferences"].location != NSNotFound) {
+                      [names addObject:name];
+                  }
+              }
+              free(classes);
+              [names sortUsingSelector:@selector(compare:)];
+              [out appendFormat:@"classes with Icon in the name and PS/IS/Settings/Preferences in it (%lu):\n", (unsigned long)names.count];
+              for (NSUInteger i = 0; i < names.count && i < 100; i++) [out appendFormat:@"  %@\n", names[i]];
+              return out;
+          }
+
+          // ---- SwiftUI list cells (the main Settings list) ---------------------------------------------
+
+          static BOOL LBXIsSwiftUICell(UIView *view) {
+              return [NSStringFromClass([view class]) rangeOfString:@"ListCollectionViewCell"].location != NSNotFound;
+          }
+
+          static void LBXCollectSwiftUICells(UIView *view, int depth, int *budget, NSMutableArray *cells) {
+              if (!view || depth > 40 || *budget <= 0 || cells.count >= 40) return;
+              (*budget)--;
+              if (LBXIsSwiftUICell(view)) {
+                  [cells addObject:view];
+                  return;
+              }
+              for (UIView *sub in view.subviews) LBXCollectSwiftUICells(sub, depth + 1, budget, cells);
+          }
+
+          // What accessibility says about a view (SwiftUI only fills this in on demand, so it may be empty).
+          static NSString *LBXAxInfo(UIView *view) {
+              @try {
+                  NSArray *elements = view.accessibilityElements;
+                  return [NSString stringWithFormat:@"label=%@ id=%@ isElement=%d elements=%lu",
+                          view.accessibilityLabel ? view.accessibilityLabel : @"-",
+                          view.accessibilityIdentifier ? view.accessibilityIdentifier : @"-",
+                          (int)view.isAccessibilityElement, (unsigned long)elements.count];
+              } @catch (NSException *exception) {
+                  return @"accessibility unreadable";
+              }
+          }
+
+          // The Settings sidebar is a SwiftUI list whose rows say nothing about themselves (no accessibility text,
+          // no identifiers), so a row is named by its position. On this iPad the sidebar has a section of 5 rows
+          // (Airplane Mode ... VPN) followed by a section of at least 11 (General ... Wallpaper); rows are only
+          // named when the list has exactly that shape.
+          static NSArray *LBXSidebarNetworkRows(void) {
+              return @[@"Airplane Mode", @"Wi-Fi", @"Bluetooth", @"Battery", @"VPN"];
+          }
+
+          static NSArray *LBXSidebarGeneralRows(void) {
+              return @[@"General", @"Accessibility", @"Apple Pencil", @"Camera", @"Control Center",
+                       @"Display & Brightness", @"Home Screen & App Library", @"Multitasking & Gestures",
+                       @"Search", @"Siri", @"Wallpaper"];
+          }
+
+          static UICollectionView *LBXCollectionOf(UIView *cell) {
+              UIView *node = cell.superview;
+              while (node && ![node isKindOfClass:[UICollectionView class]]) node = node.superview;
+              return (UICollectionView *)node;
+          }
+
+          static NSString *LBXSidebarTitle(UIView *cell) {
+              if (![cell isKindOfClass:[UICollectionViewCell class]]) return nil;
+              UICollectionView *collection = LBXCollectionOf(cell);
+              NSIndexPath *path = collection ? [collection indexPathForCell:(UICollectionViewCell *)cell] : nil;
+              if (!path) return nil;
+              NSInteger sections = collection.numberOfSections;
+              for (NSInteger section = 0; section + 1 < sections; section++) {
+                  if ([collection numberOfItemsInSection:section] != 5 ||
+                      [collection numberOfItemsInSection:section + 1] < 11) {
+                      continue;
+                  }
+                  NSArray *network = LBXSidebarNetworkRows();
+                  NSArray *general = LBXSidebarGeneralRows();
+                  if (path.section == section && path.item < (NSInteger)network.count) return network[path.item];
+                  if (path.section == section + 1 && path.item < (NSInteger)general.count) return general[path.item];
+                  return nil;
+              }
+              return nil;
+          }
+
+          // Where a cell sits in its collection view and how the sections are sized (for the report).
+          static NSString *LBXCollectionInfo(UIView *cell) {
+              @try {
+                  if (![cell isKindOfClass:[UICollectionViewCell class]]) return @"not a collection cell";
+                  UICollectionView *collection = LBXCollectionOf(cell);
+                  NSIndexPath *path = collection ? [collection indexPathForCell:(UICollectionViewCell *)cell] : nil;
+                  if (!path) return @"no index path (cell is being reused?)";
+                  NSMutableArray *counts = [NSMutableArray array];
+                  for (NSInteger section = 0; section < collection.numberOfSections && section < 14; section++) {
+                      [counts addObject:@([collection numberOfItemsInSection:section])];
+                  }
+                  NSString *title = LBXSidebarTitle(cell);
+                  return [NSString stringWithFormat:@"index %ld.%ld, sections [%@], named by position: %@",
+                          (long)path.section, (long)path.item, [counts componentsJoinedByString:@","], title ? title : @"no"];
+              } @catch (NSException *exception) {
+                  return @"collection info unreadable";
+              }
+          }
+
+          static void LBXCollectIconCandidates(UIView *view, int depth, NSMutableArray *candidates) {
+              if (!view || depth > 8 || candidates.count >= 12) return;
+              CGSize size = view.bounds.size;
+              if (size.width >= 24 && size.width <= 40 && fabs(size.width - size.height) < 1.5 && view.layer.contents) {
+                  [candidates addObject:view];
+              }
+              for (UIView *sub in view.subviews) LBXCollectIconCandidates(sub, depth + 1, candidates);
+          }
+
+          // What an icon layer holds: "CGImage 87x87", or the class of whatever else it is.
+          static NSString *LBXContentsKind(UIView *view) {
+              id contents = view.layer.contents;
+              if (!contents) return @"none";
+              CFTypeRef ref = (__bridge CFTypeRef)contents;
+              if (CFGetTypeID(ref) == CGImageGetTypeID()) {
+                  CGImageRef image = (CGImageRef)ref;
+                  return [NSString stringWithFormat:@"CGImage %zux%zu", CGImageGetWidth(image), CGImageGetHeight(image)];
+              }
+              return NSStringFromClass([contents class]);
+          }
+
+          static void LBXDeepDump(UIView *view, int depth, NSMutableString *out, int *budget) {
+              if (!view || depth > 8 || *budget <= 0) return;
+              (*budget)--;
+              for (int i = 0; i < depth; i++) [out appendString:@"  "];
+              [out appendFormat:@"%@ %@", NSStringFromClass([view class]), NSStringFromCGRect(view.frame)];
+              if (view.layer.contents) [out appendFormat:@" contents=%@", LBXContentsKind(view)];
+              if ([view isKindOfClass:[UIImageView class]]) [out appendFormat:@" image=%@", ((UIImageView *)view).image];
+              [out appendString:@"\n"];
+              for (UIView *sub in view.subviews) LBXDeepDump(sub, depth + 1, out, budget);
+          }
+
+          // Replaces the icon layer of a SwiftUI row when its title can be read and the theme has an icon for it.
+          static void LBXThemeSwiftUICell(UIView *cell) {
+              @try {
+                  NSString *title = LBXSidebarTitle(cell);
+                  if (!title.length) return;
+                  NSMutableArray *candidates = [NSMutableArray array];
+                  LBXCollectIconCandidates(cell, 0, candidates);
+                  UIView *icon = nil;
+                  CGFloat bestX = CGFLOAT_MAX;
+                  for (UIView *candidate in candidates) {
+                      CGFloat x = [candidate convertRect:candidate.bounds toView:cell].origin.x;
+                      if (x < bestX) {
+                          bestX = x;
+                          icon = candidate;
+                      }
+                  }
+                  if (!icon) return;
+                  NSArray *keys = LBXRowKeys(cell, title);
+                  NSString *stem = LBXMatchStem(keys, NO);
+                  NSString *path = stem ? LBXImagePath(@"", stem, LBXScreenScale(), LBXIsPad()) : nil;
+                  UIImage *themed = nil;
+                  if (path) {
+                      CGFloat scale = icon.layer.contentsScale > 0 ? icon.layer.contentsScale : (CGFloat)LBXScreenScale();
+                      themed = LBXFittedImageForSize(path, icon.bounds.size, scale);
+                  }
+                  if (themed.CGImage && icon.layer.contents != (__bridge id)themed.CGImage) {
+                      icon.layer.contents = (__bridge id)themed.CGImage;
+                  }
+                  NSString *rowKey = [@"swiftui|" stringByAppendingString:title];
+                  LBXNote(@"swiftui", @"settings", title, themed ? path : nil);
+                  @synchronized (gLock) {
+                      if ([gRowTitles containsObject:rowKey] || gRowLines.count >= 150) return;
+                      [gRowTitles addObject:rowKey];
+                      [gRowLines addObject:[NSString stringWithFormat:@"%@ | %@ | keys %@ | SwiftUI icon view %@ %@ | %@ | row named by its position in the list",
+                                            title, themed ? [NSString stringWithFormat:@"themed with %@", path.lastPathComponent]
+                                                          : (stem ? @"matched a name but the file could not be used" : @"no icon with this name in the theme"),
+                                            [keys componentsJoinedByString:@","], NSStringFromClass([icon class]),
+                                            LBXContentsKind(icon), NSStringFromClass([cell class])]];
+                      gDirty = YES;
+                  }
+              } @catch (NSException *exception) {
+              }
+          }
+
+          // Themes the SwiftUI rows on screen and, now and then, records what they look like.
+          static void LBXSwiftUISweep(NSArray *windows, BOOL probe) {
+              NSMutableArray *cells = [NSMutableArray array];
+              int budget = 8000;
+              for (UIWindow *window in windows) LBXCollectSwiftUICells(window, 0, &budget, cells);
+              for (UIView *cell in cells) LBXThemeSwiftUICell(cell);
+              if (!probe || !cells.count) return;
+
+              NSMutableString *text = [NSMutableString stringWithFormat:@"%lu SwiftUI list cells on screen\n", (unsigned long)cells.count];
+              for (NSUInteger i = 0; i < cells.count && i < 6; i++) {
+                  UIView *cell = cells[i];
+                  [text appendFormat:@"cell %lu: %@ | %@ | %@\n", (unsigned long)i, NSStringFromCGRect([cell convertRect:cell.bounds toView:nil]),
+                   LBXAxInfo(cell), LBXCollectionInfo(cell)];
+                  int deepBudget = 50;
+                  LBXDeepDump(cell, 0, text, &deepBudget);
+              }
+              @synchronized (gLock) {
+                  if (![gSwiftTexts containsObject:text]) {
+                      [gSwiftTexts addObject:text];
+                      if (gSwiftTexts.count > 2) [gSwiftTexts removeObjectAtIndex:0];
+                      gDirty = YES;
+                  }
+              }
+          }
+
+          static void LBXSweepView(UIView *view, int depth, int *budget) {
+              if (!view || depth > 40 || *budget <= 0) return;
+              (*budget)--;
+              if ([view isKindOfClass:[UIImageView class]]) {
+                  UIImageView *imageView = (UIImageView *)view;
+                  UIImage *current = imageView.image;
+                  UIImage *themed = current ? LBXThemedRowImage(imageView, current) : nil;
+                  if (themed && themed != current) imageView.image = themed;
+              }
+              for (UIView *sub in view.subviews) LBXSweepView(sub, depth + 1, budget);
+          }
+
+          // Counts view classes, lists the tables and collections on screen and the icon-sized views (is the icon
+          // an image view with an image, or something drawn some other way?).
+          static void LBXStatsView(UIView *view, int depth, int *budget, NSMutableDictionary *classes,
+                                   NSMutableArray *lists, NSMutableDictionary *icons) {
+              if (!view || depth > 40 || *budget <= 0) return;
+              (*budget)--;
+              NSString *name = NSStringFromClass([view class]);
+              classes[name] = @([classes[name] integerValue] + 1);
+              BOOL isTable = [view isKindOfClass:[UITableView class]];
+              BOOL isCollection = [view isKindOfClass:[UICollectionView class]];
+              if ((isTable || isCollection) && lists.count < 8) {
+                  NSArray *cells = nil;
+                  if (isTable) {
+                      cells = [(UITableView *)view visibleCells];
+                  } else {
+                      cells = [(UICollectionView *)view visibleCells];
+                  }
+                  NSMutableArray *kinds = [NSMutableArray array];
+                  for (UIView *cell in cells) {
+                      NSString *kind = NSStringFromClass([cell class]);
+                      if (![kinds containsObject:kind] && kinds.count < 4) [kinds addObject:kind];
+                  }
+                  [lists addObject:[NSString stringWithFormat:@"%@ %@ visible cells=%lu (%@)", name,
+                                    NSStringFromCGRect([view convertRect:view.bounds toView:nil]),
+                                    (unsigned long)cells.count, [kinds componentsJoinedByString:@", "]]];
+              }
+              CGSize size = view.bounds.size;
+              if (size.width >= 24 && size.width <= 40 && fabs(size.width - size.height) < 1.5) {
+                  NSString *how;
+                  if ([view isKindOfClass:[UIImageView class]]) {
+                      how = ((UIImageView *)view).image ? @"image set" : @"no image";
+                  } else {
+                      how = view.layer.contents ? @"layer contents" : @"plain";
+                  }
+                  NSString *key = [NSString stringWithFormat:@"%@ (%@)", name, how];
+                  icons[key] = @([icons[key] integerValue] + 1);
+              }
+              for (UIView *sub in view.subviews) LBXStatsView(sub, depth + 1, budget, classes, lists, icons);
+          }
+
+          static void LBXUpdateStats(NSArray *windows) {
+              NSMutableDictionary *classes = [NSMutableDictionary dictionary];
+              NSMutableDictionary *icons = [NSMutableDictionary dictionary];
+              NSMutableArray *lists = [NSMutableArray array];
+              int budget = 8000;
+              for (UIWindow *window in windows) LBXStatsView(window, 0, &budget, classes, lists, icons);
+
+              NSArray *names = [classes keysSortedByValueUsingComparator:^NSComparisonResult(id a, id b) {
+                  return [b compare:a];
+              }];
+              NSMutableArray *top = [NSMutableArray array];
+              for (NSString *name in names) {
+                  if (top.count >= 30) break;
+                  [top addObject:[NSString stringWithFormat:@"%@=%@", name, classes[name]]];
+              }
+              NSMutableArray *iconParts = [NSMutableArray array];
+              for (NSString *key in [icons.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                  [iconParts addObject:[NSString stringWithFormat:@"%@ x%@", key, icons[key]]];
+              }
+              NSString *text = [NSString stringWithFormat:@"windows: %lu\nlists: %@\nicon-sized views (24-40pt square): %@\nclasses: %@\n",
+                                (unsigned long)windows.count,
+                                lists.count ? [lists componentsJoinedByString:@" | "] : @"none",
+                                iconParts.count ? [iconParts componentsJoinedByString:@", "] : @"none",
+                                [top componentsJoinedByString:@", "]];
+              @synchronized (gLock) {
+                  if (![gStatsTexts containsObject:text]) {
+                      [gStatsTexts addObject:text];
+                      if (gStatsTexts.count > 4) [gStatsTexts removeObjectAtIndex:0];
+                      gDirty = YES;
+                  }
+              }
+          }
+
+          // Goes over everything on screen once (main thread): catches icons that were set before their image
+          // view was inside a row, and fills the report.
+          static void LBXSweepAll(void) {
+              if (!gRowTheming) return;
+              @try {
+                  NSMutableArray *windows = [NSMutableArray array];
+                  UIApplication *app = [UIApplication sharedApplication];
+                  for (UIScene *scene in app.connectedScenes) {
+                      if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                      for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                          if (![windows containsObject:window]) [windows addObject:window];
+                      }
+                  }
+                  for (UIWindow *window in app.windows) {
+                      if (![windows containsObject:window]) [windows addObject:window];
+                  }
+                  int budget = 8000;
+                  for (UIWindow *window in windows) LBXSweepView(window, 0, &budget);
+                  BOOL periodic = (gSweepCount < 8 || gSweepCount % 10 == 0);
+                  LBXSwiftUISweep(windows, periodic);
+                  if (periodic) LBXUpdateStats(windows);
+                  if (gSweepCount == 10 || gSweepCount == 180) {
+                      NSString *listing = LBXIconMethodListing();
+                      @synchronized (gLock) {
+                          gMethodText = listing;
+                          gDirty = YES;
+                      }
+                  }
+              } @catch (NSException *exception) {
+              }
+          }
+
+          #pragma mark - Survey of what SpringBoard asks for and how Clock and Calendar are drawn
+
+          // Written about 45 and 100 seconds after SpringBoard starts. Read-only.
+          static void LBXWriteSpringBoardSurvey(void) {
+              @try {
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSMutableString *out = [NSMutableString stringWithFormat:@"LumenBoard Resources %@ SpringBoard survey (read-only, nothing is replaced)\n", LBX_VERSION];
+                  NSArray *needles = @[@"clock", @"calendar", @"dial", @"hand", @"mobilecal", @"mobiletimer", @"date"];
+
+                  NSArray *seen = nil;
+                  NSDictionary *counts = nil;
+                  @synchronized (gLock) {
+                      seen = [[gSeen allObjects] sortedArrayUsingSelector:@selector(compare:)];
+                      counts = [gBundleCounts copy];
+                  }
+                  [out appendFormat:@"\nDistinct lookups noted so far: %lu (watching: %@)\n", (unsigned long)seen.count, gWatch ? @"yes" : @"finished"];
+                  NSArray *byCount = [counts keysSortedByValueUsingComparator:^NSComparisonResult(id a, id b) {
+                      return [b compare:a];
+                  }];
+                  NSMutableArray *top = [NSMutableArray array];
+                  for (NSString *bundleID in byCount) {
+                      if (top.count >= 25) break;
+                      [top addObject:[NSString stringWithFormat:@"%@=%@", bundleID, counts[bundleID]]];
+                  }
+                  [out appendFormat:@"bundles asked, most first: %@\n", [top componentsJoinedByString:@", "]];
+
+                  [out appendString:@"\nLOOKUPS that mention clock/calendar/dial/hand/date (kind|bundle|name)\n"];
+                  NSUInteger shown = 0;
+                  for (NSString *key in seen) {
+                      NSString *lower = key.lowercaseString;
+                      for (NSString *needle in needles) {
+                          if ([lower rangeOfString:needle].location != NSNotFound) {
+                              [out appendFormat:@"  %@\n", key];
+                              shown++;
+                              break;
+                          }
+                      }
+                      if (shown >= 250) break;
+                  }
+                  if (!shown) [out appendString:@"  (none)\n"];
+
+                  // files the enabled LumenBoard themes have for SpringBoard
+                  NSDictionary *config = [NSDictionary dictionaryWithContentsOfFile:LBX_ROOT @"/var/mobile/Library/LumenBoard/Config.plist"];
+                  id enabledValue = config[@"EnabledThemes"];
+                  NSArray *enabled = [enabledValue isKindOfClass:[NSArray class]] ? enabledValue : @[];
+                  NSMutableDictionary *files = [NSMutableDictionary dictionary];
+                  for (id themeName in enabled) {
+                      if (![themeName isKindOfClass:[NSString class]]) continue;
+                      NSString *bundlesDir = [[LBX_THEMES stringByAppendingPathComponent:themeName] stringByAppendingPathComponent:@"Bundles"];
+                      for (NSString *folder in [fm contentsOfDirectoryAtPath:bundlesDir error:nil]) {
+                          if ([folder.lowercaseString rangeOfString:@"springboard"].location == NSNotFound) continue;
+                          NSString *dir = [bundlesDir stringByAppendingPathComponent:folder];
+                          for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                              NSString *lower = file.lowercaseString;
+                              if (!files[lower]) files[lower] = [NSString stringWithFormat:@"%@/%@/%@", themeName, folder, file];
+                          }
+                      }
+                  }
+                  [out appendFormat:@"\nTHEME FILES in Bundles/*springboard* of the enabled themes (first theme wins): %lu\n", (unsigned long)files.count];
+                  shown = 0;
+                  for (NSString *lower in [files.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                      for (NSString *needle in needles) {
+                          if ([lower rangeOfString:needle].location != NSNotFound) {
+                              [out appendFormat:@"  %@ -> %@\n", lower, files[lower]];
+                              shown++;
+                              break;
+                          }
+                      }
+                      if (shown >= 80) break;
+                  }
+                  if (!shown) [out appendString:@"  (none with those words)\n"];
+
+                  // which lookups seen in SpringBoard a theme file would answer
+                  [out appendString:@"\nLOOKUPS in a SpringBoard bundle that an enabled theme has a file for (if the theme were listed)\n"];
+                  shown = 0;
+                  for (NSString *key in seen) {
+                      NSArray *parts = [key componentsSeparatedByString:@"|"];
+                      if (parts.count < 3) continue;
+                      NSString *bundleID = parts[1];
+                      if ([bundleID rangeOfString:@"springboard"].location == NSNotFound) continue;
+                      NSString *name = parts[2];
+                      NSString *ext = name.pathExtension.lowercaseString;
+                      NSString *stem = LBXIsImageExt(ext) ? [name stringByDeletingPathExtension] : name;
+                      if (!LBXIsImageExt(ext)) ext = @"png";
+                      int wanted = 0;
+                      NSString *base = LBXBaseName(stem, &wanted);
+                      for (NSString *candidate in LBXCandidates(base, ext, 2, YES)) {
+                          NSString *hit = files[candidate];
+                          if (hit) {
+                              [out appendFormat:@"  %@ / %@ -> %@\n", bundleID, name, hit];
+                              shown++;
+                              break;
+                          }
+                      }
+                      if (shown >= 80) break;
+                  }
+                  if (!shown) [out appendString:@"  (none)\n"];
+
+                  // classes that could draw the Clock and Calendar icons
+                  unsigned int count = 0;
+                  Class *classes = objc_copyClassList(&count);
+                  NSMutableArray *names = [NSMutableArray array];
+                  for (unsigned int i = 0; i < count; i++) {
+                      NSString *name = [NSString stringWithUTF8String:class_getName(classes[i])];
+                      if (!name) continue;
+                      BOOL clockOrCalendar = [name rangeOfString:@"Clock"].location != NSNotFound ||
+                                             [name rangeOfString:@"Calendar"].location != NSNotFound;
+                      if (!clockOrCalendar) continue;
+                      if ([name hasPrefix:@"SB"] || [name rangeOfString:@"Icon"].location != NSNotFound ||
+                          [name rangeOfString:@"SpringBoard"].location != NSNotFound) {
+                          [names addObject:name];
+                      }
+                  }
+                  free(classes);
+                  for (NSString *known in @[@"SBClockApplicationIcon", @"SBClockApplicationIconImageView",
+                                            @"SBCalendarApplicationIcon", @"SBCalendarApplicationIconImageView",
+                                            @"SBHClockApplicationIconImageView", @"SBHCalendarApplicationIconImageView"]) {
+                      if (NSClassFromString(known) && ![names containsObject:known]) [names addObject:known];
+                  }
+                  [names sortUsingSelector:@selector(compare:)];
+                  [out appendFormat:@"\nCLASSES with Clock or Calendar in the name (and SB, Icon or SpringBoard) (%lu):\n", (unsigned long)names.count];
+                  for (NSUInteger i = 0; i < names.count && i < 80; i++) [out appendFormat:@"  %@\n", names[i]];
+                  NSUInteger listed = 0;
+                  for (NSString *name in names) {
+                      BOOL drawsIcon = [name rangeOfString:@"Icon"].location != NSNotFound;
+                      if (!drawsIcon || listed >= 8) continue;
+                      LBXAppendAllMethods(out, NSClassFromString(name), name, NO, 45);
+                      listed++;
+                  }
+                  [out writeToFile:LBX_DIR @"/survey-springboard.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              } @catch (NSException *exception) {
+              }
+          }
+
+          #pragma mark - Clock icon (0.4.0: the theme's Clock face, hands and dots, and a log of what was done)
+
+          // Same layout as SBIconImageInfo (size, scale, corner radius): SpringBoard passes it by value to the class methods hooked below.
+          typedef struct {
+              CGSize size;
+              double scale;
+              double continuousCornerRadius;
+          } LBXIconImageInfo;
+
+          static NSHashTable *gClockViews;          // Clock icon views seen on screen (weak), SpringBoard only
+          static NSMutableArray *gClockSnapshots;   // what the first Clock icon views looked like, as text
+          static NSString *gClockHookStatus = @"not installed";
+          static int gClockSeen = 0;
+
+          static BOOL gClockThemeOn = NO;           // put the theme's Clock files into the Clock icon
+          static NSString *gClockStatus = @"not started";
+          static int gClockGuardCount = 0;          // starts in a row that ended before the Clock theming had run for 25 seconds
+          static NSDictionary *gClockConfig;        // clock.txt: part -> { off, scale, pivotX, pivotY }
+          static NSMutableDictionary *gClockParts;  // part -> { image, path, pivotX, pivotY, scale, note }, or NSNull when the theme has no file
+          static NSMapTable *gClockFaceCache;       // stock face image -> themed face image
+          static NSDictionary *gClockIndex;         // lowercased file name -> absolute path, from the enabled LumenBoard themes
+          static NSArray *gClockThemes;             // the enabled LumenBoard themes, in order
+          static int gClockFaceCalls = 0;
+          static int gClockFaceThemed = 0;
+          static int gClockHandsApplied = 0;
+          static char kLBXFaceKey;
+          static char kLBXStockKey;                     // CALayer: what SpringBoard set (size, turning point, icon width) before the theme went in
+          static char kLBXOursKey;                      // CALayer: what the theming itself set last
+          static NSString *gClockSizeMode = @"stock";   // clock.txt "size": stock (the default) or face
+          static NSMutableDictionary *gClockSizing;     // part -> how its size and turning point were worked out, for survey-clock.txt
+
+          // Files of the enabled LumenBoard themes in Bundles/*springboard*; the first theme that has a file wins.
+          static NSDictionary *LBXClockIndex(void) {
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSDictionary *config = [NSDictionary dictionaryWithContentsOfFile:LBX_ROOT @"/var/mobile/Library/LumenBoard/Config.plist"];
+                  id enabledValue = config[@"EnabledThemes"];
+                  NSArray *enabled = [enabledValue isKindOfClass:[NSArray class]] ? enabledValue : @[];
+                  NSMutableDictionary *files = [NSMutableDictionary dictionary];
+                  NSMutableArray *themes = [NSMutableArray array];
+                  for (id themeName in enabled) {
+                      if (![themeName isKindOfClass:[NSString class]]) continue;
+                      [themes addObject:themeName];
+                      NSString *bundlesDir = [[LBX_THEMES stringByAppendingPathComponent:themeName] stringByAppendingPathComponent:@"Bundles"];
+                      for (NSString *folder in [fm contentsOfDirectoryAtPath:bundlesDir error:nil]) {
+                          if ([folder.lowercaseString rangeOfString:@"springboard"].location == NSNotFound) continue;
+                          NSString *dir = [bundlesDir stringByAppendingPathComponent:folder];
+                          for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                              NSString *lower = file.lowercaseString;
+                              if (!files[lower]) files[lower] = [dir stringByAppendingPathComponent:file];
+                          }
+                      }
+                  }
+                  gClockThemes = themes;
+                  gClockIndex = files;
+              });
+              return gClockIndex;
+          }
+
+          static NSString *LBXClockBase(NSString *part) {
+              if ([part isEqualToString:@"face"]) return @"clockiconbackgroundsquare";
+              if ([part isEqualToString:@"hours"]) return @"clockiconhourhand";
+              if ([part isEqualToString:@"minutes"]) return @"clockiconminutehand";
+              if ([part isEqualToString:@"seconds"]) return @"clockiconsecondhand";
+              if ([part isEqualToString:@"blackdot"]) return @"clockiconblackdot";
+              if ([part isEqualToString:@"reddot"]) return @"clockiconreddot";
+              return nil;
+          }
+
+          // First and last pixel row of an image that has something in it (alpha above 16), and the image's height.
+          static BOOL LBXAlphaRows(CGImageRef image, size_t *top, size_t *bottom, size_t *height) {
+              size_t w = CGImageGetWidth(image);
+              size_t h = CGImageGetHeight(image);
+              if (!w || !h || w > 1024 || h > 1024) return NO;
+              uint8_t *data = calloc(w * h, 1);
+              if (!data) return NO;
+              CGContextRef context = CGBitmapContextCreate(data, w, h, 8, w, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+              if (!context) {
+                  free(data);
+                  return NO;
+              }
+              CGContextDrawImage(context, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), image);
+              CGContextRelease(context);
+              size_t first = h;
+              size_t last = 0;
+              for (size_t y = 0; y < h; y++) {
+                  const uint8_t *row = data + y * w;
+                  for (size_t x = 0; x < w; x++) {
+                      if (row[x] > 16) {
+                          if (y < first) first = y;
+                          last = y + 1;
+                          break;
+                      }
+                  }
+              }
+              free(data);
+              if (last <= first) return NO;
+              *top = first;
+              *bottom = last;
+              *height = h;
+              return YES;
+          }
+
+          // clock.txt: lines like "hours pivot 0.5 0.79", "minutes scale 1.1", "face off" or "size face". Lines starting with # are ignored.
+          static NSDictionary *LBXClockReadConfig(void) {
+              NSMutableDictionary *config = [NSMutableDictionary dictionary];
+              NSString *text = [NSString stringWithContentsOfFile:LBX_DIR @"/clock.txt" encoding:NSUTF8StringEncoding error:nil];
+              for (NSString *line in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                  NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                  if (!trimmed.length || [trimmed hasPrefix:@"#"]) continue;
+                  NSMutableArray *words = [NSMutableArray array];
+                  for (NSString *word in [trimmed.lowercaseString componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]) {
+                      if (word.length) [words addObject:word];
+                  }
+                  if (words.count < 2) continue;
+                  if ([words[0] isEqualToString:@"size"]) {
+                      config[@"size"] = @{@"mode": words[1]};
+                      continue;
+                  }
+                  NSMutableDictionary *entry = config[words[0]] ?: [NSMutableDictionary dictionary];
+                  NSString *key = words[1];
+                  if ([key isEqualToString:@"off"]) {
+                      entry[@"off"] = @YES;
+                  } else if ([key isEqualToString:@"scale"] && words.count >= 3) {
+                      entry[@"scale"] = @([words[2] doubleValue]);
+                  } else if ([key isEqualToString:@"pivot"] && words.count >= 3) {
+                      if (words.count >= 4) {
+                          entry[@"pivotX"] = @([words[2] doubleValue]);
+                          entry[@"pivotY"] = @([words[3] doubleValue]);
+                      } else {
+                          entry[@"pivotY"] = @([words[2] doubleValue]);
+                      }
+                  }
+                  config[words[0]] = entry;
+              }
+              return config;
+          }
+
+          // How wide the theme's own Clock face is, in points (the theme draws its hands and dots on the same canvas), or 0 if unknown.
+          static double LBXClockCanvasWidth(NSString *partPath) {
+              NSString *dir = [partPath stringByDeletingLastPathComponent];
+              NSMutableDictionary *files = [NSMutableDictionary dictionary];
+              for (NSString *file in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
+                  files[file.lowercaseString] = [dir stringByAppendingPathComponent:file];
+              }
+              NSString *facePath = LBXLookup(files, LBXCandidates(@"clockiconbackgroundsquare", @"png", LBXScreenScale(), LBXIsPad()));
+              UIImage *face = facePath ? LBXLoadImage(facePath) : nil;
+              return face ? face.size.width : 0;
+          }
+
+          // The theme's file for one part of the Clock icon, with where it turns and how big it is, or nil when there is none.
+          static NSDictionary *LBXBuildClockPart(NSString *part) {
+              NSDictionary *entry = gClockConfig[part];
+              if ([entry[@"off"] boolValue]) return nil;
+              NSString *base = LBXClockBase(part);
+              NSString *path = base ? LBXLookup(LBXClockIndex(), LBXCandidates(base, @"png", LBXScreenScale(), LBXIsPad())) : nil;
+              if (!path) return nil;
+              UIImage *image = LBXLoadImage(path);
+              if (!image || !image.CGImage) return nil;
+
+              double pivotX = 0.5;
+              double pivotY = 0.5;
+              NSString *note = @"turns about the image centre";
+              int hand = [part isEqualToString:@"hours"] ? 1 : [part isEqualToString:@"minutes"] ? 2 : [part isEqualToString:@"seconds"] ? 3 : 0;
+              if (hand) {
+                  // how far down the stock hand its turning point is (the stock layers' own anchor points)
+                  static const double stock[4] = {0.5, 0.7904, 0.8561, 0.8745};
+                  size_t top = 0;
+                  size_t bottom = 0;
+                  size_t height = 0;
+                  if (LBXAlphaRows(image.CGImage, &top, &bottom, &height)) {
+                      double t = (double)top / (double)height;
+                      double b = (double)bottom / (double)height;
+                      if (b <= 0.62) {
+                          note = [NSString stringWithFormat:@"hand in the upper half (rows %zu-%zu of %zu): turns about the image centre", top, bottom, height];
+                      } else {
+                          pivotY = t + stock[hand] * (b - t);
+                          note = [NSString stringWithFormat:@"hand and tail (rows %zu-%zu of %zu): turns %.3f of the way down the hand, like the stock hand", top, bottom, height, stock[hand]];
+                      }
+                  } else {
+                      pivotY = stock[hand];
+                      note = @"image not readable: turns where the stock hand does";
+                  }
+              }
+              double scale = 1.0;
+              if ([entry[@"scale"] doubleValue] > 0) scale = [entry[@"scale"] doubleValue];
+              if (entry[@"pivotX"]) pivotX = [entry[@"pivotX"] doubleValue];
+              if (entry[@"pivotY"]) pivotY = [entry[@"pivotY"] doubleValue];
+              if (entry[@"pivotX"] || entry[@"pivotY"]) note = [note stringByAppendingString:@" (pivot set in clock.txt)"];
+              double canvas = [part isEqualToString:@"face"] ? 0 : LBXClockCanvasWidth(path);
+              return @{@"image": image, @"path": path, @"pivotX": @(pivotX), @"pivotY": @(pivotY), @"scale": @(scale), @"note": note,
+                       @"setX": @(entry[@"pivotX"] != nil), @"setY": @(entry[@"pivotY"] != nil), @"canvas": @(canvas)};
+          }
+
+          static NSDictionary *LBXClockPart(NSString *part) {
+              @synchronized (gLock) {
+                  id cached = gClockParts[part];
+                  if (cached) return (cached == [NSNull null]) ? nil : cached;
+              }
+              NSDictionary *info = nil;
+              @try {
+                  info = LBXBuildClockPart(part);
+              } @catch (NSException *exception) {
+                  info = nil;
+              }
+              @synchronized (gLock) {
+                  gClockParts[part] = info ?: (id)[NSNull null];
+              }
+              return info;
+          }
+
+          // If SpringBoard ends twice in a row within 25 seconds of the first themed Clock part, the theming switches itself off.
+          static void LBXClockGuardBegin(void) {
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  [[NSString stringWithFormat:@"%d", gClockGuardCount + 1] writeToFile:LBX_DIR @"/clock-pending"
+                                                                            atomically:YES
+                                                                              encoding:NSUTF8StringEncoding
+                                                                                 error:nil];
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                      [[NSFileManager defaultManager] removeItemAtPath:LBX_DIR @"/clock-pending" error:nil];
+                  });
+              });
+          }
+
+          // The icon image SpringBoard made for the Clock, with the theme's face in its place. The stock image's shape (rounded
+          // corners or square) is kept: the theme face is drawn first, then only the parts the stock image covers are kept.
+          static UIImage *LBXClockFace(UIImage *original) {
+              if (!original || !gClockThemeOn) return original;
+              @try {
+                  if (objc_getAssociatedObject(original, &kLBXFaceKey)) return original;
+                  @synchronized (gLock) {
+                      gClockFaceCalls++;
+                      UIImage *known = [gClockFaceCache objectForKey:original];
+                      if (known) return known;
+                  }
+                  NSDictionary *part = LBXClockPart(@"face");
+                  UIImage *face = part[@"image"];
+                  CGSize size = original.size;
+                  if (!face || size.width < 1 || size.height < 1) return original;
+                  LBXClockGuardBegin();
+                  UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+                  format.scale = original.scale;
+                  format.opaque = NO;
+                  UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+                  UIImage *themed = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                      CGRect rect = CGRectMake(0, 0, size.width, size.height);
+                      [face drawInRect:rect];
+                      // -[UIImage drawInRect:] always paints with the normal blend mode and ignores CGContextSetBlendMode, so a plain
+                      // drawInRect: here laid the stock face over the theme's (the theme's square plate then showed as grey corners).
+                      [original drawInRect:rect blendMode:kCGBlendModeDestinationIn alpha:1.0];
+                  }];
+                  if (!themed) return original;
+                  objc_setAssociatedObject(themed, &kLBXFaceKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                  @synchronized (gLock) {
+                      [gClockFaceCache setObject:themed forKey:original];
+                      gClockFaceThemed++;
+                  }
+                  return themed;
+              } @catch (NSException *exception) {
+                  return original;
+              }
+          }
+
+          static CALayer *LBXClockLayer(id view, const char *name) {
+              Ivar ivar = class_getInstanceVariable(object_getClass(view), name);
+              if (!ivar) return nil;
+              id layer = object_getIvar(view, ivar);
+              return [layer isKindOfClass:[CALayer class]] ? layer : nil;
+          }
+
+          // What SpringBoard itself set on one of the Clock icon's layers (size and turning point) before the theme went in.
+          typedef struct {
+              BOOL known;
+              CGSize size;
+              CGPoint anchor;
+          } LBXStockLayer;
+
+          // It is kept on the layer (kLBXStockKey, with the icon width it was taken at) and taken afresh whenever SpringBoard sets the
+          // layer again, which is when the layer no longer shows what the theming set last (kLBXOursKey).
+          static LBXStockLayer LBXClockStock(CALayer *layer, CGFloat iconWidth) {
+              LBXStockLayer result;
+              result.known = NO;
+              result.size = CGSizeZero;
+              result.anchor = CGPointZero;
+              CGRect b = layer.bounds;
+              CGPoint a = layer.anchorPoint;
+              NSArray *ours = objc_getAssociatedObject(layer, &kLBXOursKey);
+              BOOL isOurs = ours.count == 4 &&
+                            fabs(b.size.width - [ours[0] doubleValue]) < 0.01 &&
+                            fabs(b.size.height - [ours[1] doubleValue]) < 0.01 &&
+                            fabs(a.x - [ours[2] doubleValue]) < 0.001 &&
+                            fabs(a.y - [ours[3] doubleValue]) < 0.001;
+              if (!isOurs && b.size.width > 0.2 && b.size.height > 0.2) {
+                  objc_setAssociatedObject(layer, &kLBXStockKey, @[@(b.size.width), @(b.size.height), @(a.x), @(a.y), @(iconWidth)],
+                                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+              }
+              NSArray *stock = objc_getAssociatedObject(layer, &kLBXStockKey);
+              if (stock.count == 5 && [stock[4] doubleValue] > 1) {
+                  double ratio = iconWidth / [stock[4] doubleValue];   // the icon may have been resized since
+                  result.known = YES;
+                  result.size = CGSizeMake([stock[0] doubleValue] * ratio, [stock[1] doubleValue] * ratio);
+                  result.anchor = CGPointMake([stock[2] doubleValue], [stock[3] doubleValue]);
+              }
+              return result;
+          }
+
+          // Size and turning point of one Clock part. By default (clock.txt "size stock") a part keeps the size and the turning point of
+          // the stock layer and only its picture is the theme's: that is where the system's own hand or dot sits, whatever size the
+          // theme drew its picture at. When the stock layer is not known yet (or looks wrong), or with "size face", the picture is used
+          // at its own size scaled like the theme's face (the face and the hands share one canvas), turning where LBXBuildClockPart
+          // worked out.
+          static void LBXClockTarget(NSString *name, NSDictionary *part, CGFloat iconWidth, LBXStockLayer stock,
+                                     CGSize *bounds, CGPoint *anchor, NSString **how) {
+              UIImage *image = part[@"image"];
+              double user = [part[@"scale"] doubleValue];
+              BOOL hand = [name isEqualToString:@"hours"] || [name isEqualToString:@"minutes"] || [name isEqualToString:@"seconds"];
+              BOOL useStock = stock.known && ![gClockSizeMode isEqualToString:@"face"];
+              if (useStock) {
+                  double reach = stock.anchor.y * stock.size.height;   // how far a stock hand reaches from its turning point
+                  if (hand) {
+                      useStock = reach > iconWidth * 0.08 && reach < iconWidth * 0.5;
+                  } else {
+                      useStock = stock.size.width > iconWidth * 0.01 && stock.size.width < iconWidth * 0.3;
+                  }
+              }
+              if (useStock) {
+                  *bounds = CGSizeMake(stock.size.width * user, stock.size.height * user);
+                  *anchor = CGPointMake([part[@"setX"] boolValue] ? [part[@"pivotX"] doubleValue] : stock.anchor.x,
+                                        [part[@"setY"] boolValue] ? [part[@"pivotY"] doubleValue] : stock.anchor.y);
+                  *how = [NSString stringWithFormat:@"stock layer %.1fx%.1f pt turning (%.3f, %.3f), times clock.txt size %g, the theme's picture stretched into it",
+                          stock.size.width, stock.size.height, anchor->x, anchor->y, user];
+              } else {
+                  double canvas = [part[@"canvas"] doubleValue];
+                  double base = canvas > 1 ? iconWidth / canvas : iconWidth / 60.0;
+                  *bounds = CGSizeMake(image.size.width * base * user, image.size.height * base * user);
+                  *anchor = CGPointMake([part[@"pivotX"] doubleValue], [part[@"pivotY"] doubleValue]);
+                  *how = [NSString stringWithFormat:@"the theme's own size: canvas %.0f pt shown at %.0f pt, factor %.3f, times clock.txt size %g, turning (%.3f, %.3f) (%@)",
+                          canvas > 1 ? canvas : 60.0, (double)iconWidth, base, user, anchor->x, anchor->y,
+                          [gClockSizeMode isEqualToString:@"face"] ? @"size face is set in clock.txt"
+                                                                   : (stock.known ? @"the stock layer looked wrong" : @"stock layer not known yet")];
+              }
+          }
+
+          // Puts the theme's hands and dots into the Clock icon's five layers. Safe to call as often as you like: a layer that
+          // already shows the theme's image at the right size and turning point is left alone.
+          static void LBXClockHands(id view) {
+              if (!gClockThemeOn) return;
+              @try {
+                  UIView *clockView = (UIView *)view;
+                  CGFloat width = clockView.bounds.size.width;
+                  if (width < 8) return;
+                  CGPoint center = CGPointMake(CGRectGetMidX(clockView.bounds), CGRectGetMidY(clockView.bounds));
+                  static NSString *const partNames[5] = {@"hours", @"minutes", @"seconds", @"blackdot", @"reddot"};
+                  static const char *const ivarNames[5] = {"_hours", "_minutes", "_seconds", "_hourMinuteDot", "_secondDot"};
+                  for (int i = 0; i < 5; i++) {
+                      NSDictionary *part = LBXClockPart(partNames[i]);
+                      UIImage *image = part[@"image"];
+                      if (!image) continue;
+                      CALayer *layer = LBXClockLayer(view, ivarNames[i]);
+                      if (!layer) continue;
+                      LBXStockLayer stock = LBXClockStock(layer, width);   // before anything below changes the layer
+                      CGSize bounds = CGSizeZero;
+                      CGPoint anchor = CGPointZero;
+                      NSString *how = nil;
+                      LBXClockTarget(partNames[i], part, width, stock, &bounds, &anchor, &how);
+                      BOOL same = layer.contents == (__bridge id)image.CGImage &&
+                                  fabs(layer.bounds.size.width - bounds.width) < 0.01 &&
+                                  fabs(layer.bounds.size.height - bounds.height) < 0.01 &&
+                                  fabs(layer.anchorPoint.x - anchor.x) < 0.001 &&
+                                  fabs(layer.anchorPoint.y - anchor.y) < 0.001 &&
+                                  fabs(layer.position.x - center.x) < 0.01 &&
+                                  fabs(layer.position.y - center.y) < 0.01;
+                      if (same) continue;
+                      LBXClockGuardBegin();
+                      [CATransaction begin];
+                      [CATransaction setDisableActions:YES];
+                      layer.contents = (__bridge id)image.CGImage;
+                      layer.contentsScale = image.scale;
+                      layer.contentsGravity = kCAGravityResize;
+                      layer.bounds = CGRectMake(0, 0, bounds.width, bounds.height);
+                      layer.anchorPoint = anchor;
+                      layer.position = center;
+                      [CATransaction commit];
+                      objc_setAssociatedObject(layer, &kLBXOursKey, @[@(bounds.width), @(bounds.height), @(anchor.x), @(anchor.y)],
+                                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                      @synchronized (gLock) {
+                          gClockSizing[partNames[i]] = how;
+                      }
+                      gClockHandsApplied++;
+                  }
+              } @catch (NSException *exception) {
+              }
+          }
+
+          static void LBXClockSetup(void) {
+              NSFileManager *fm = [NSFileManager defaultManager];
+              if (![fm fileExistsAtPath:LBX_DIR @"/clock.txt"]) {
+                  NSString *template = @"# LumenBoard Resources: how the theme's Clock parts are placed (optional, respring after editing).\n"
+                                       @"# Parts: face hours minutes seconds blackdot reddot. One setting per line, for example:\n"
+                                       @"#\n"
+                                       @"#   hours pivot 0.5 0.79    where the hand turns, as fractions of its image (x y; 0 0 is the top left).\n"
+                                       @"#                           A single number is y: 1 is the bottom end of the image.\n"
+                                       @"#   minutes scale 1.1       make a part 10 percent bigger (0.9 is smaller)\n"
+                                       @"#   face off                keep the stock part\n"
+                                       @"#   size face               size the parts like the theme's own face. Without it (size stock) a part keeps\n"
+                                       @"#                           the size and turning point of the stock hand or dot and only gets the theme's picture.\n"
+                                       @"#\n"
+                                       @"# survey-clock.txt says which file and which turning point every part used.\n";
+                  [template writeToFile:LBX_DIR @"/clock.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              }
+              gClockConfig = LBXClockReadConfig();
+              NSDictionary *sizeLine = [gClockConfig[@"size"] isKindOfClass:[NSDictionary class]] ? gClockConfig[@"size"] : nil;
+              gClockSizeMode = [sizeLine[@"mode"] isEqualToString:@"face"] ? @"face" : @"stock";
+              gClockSizing = [NSMutableDictionary dictionary];
+              gClockParts = [NSMutableDictionary dictionary];
+              gClockFaceCache = [NSMapTable weakToStrongObjectsMapTable];
+              NSString *pending = [NSString stringWithContentsOfFile:LBX_DIR @"/clock-pending" encoding:NSUTF8StringEncoding error:nil];
+              gClockGuardCount = pending.length ? [pending intValue] : 0;
+              if ([fm fileExistsAtPath:LBX_DIR @"/clock-off"]) {
+                  gClockStatus = @"off: the file clock-off exists";
+              } else if (gClockGuardCount >= 2) {
+                  gClockStatus = @"off: SpringBoard ended twice in a row soon after the Clock theming started (delete the file clock-pending to try again)";
+              } else {
+                  gClockThemeOn = YES;
+                  gClockStatus = gClockGuardCount ? @"on (the last start ended soon after the Clock theming began, once)" : @"on";
+              }
+              LBXLog(@"Clock theming: %@", gClockStatus);
+          }
+
+          #pragma mark - Clock icon survey (read-only log of the result)
+
+          static NSString *LBXLayerContents(CALayer *layer) {
+              id contents = layer.contents;
+              if (!contents) return @"none";
+              if (CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
+                  CGImageRef image = (__bridge CGImageRef)contents;
+                  return [NSString stringWithFormat:@"CGImage %zux%zu", CGImageGetWidth(image), CGImageGetHeight(image)];
+              }
+              return [NSString stringWithFormat:@"<%@>", NSStringFromClass([contents class])];
+          }
+
+          // The layers of a view as an indented list: what each one holds, how big it is and how far it is turned.
+          static void LBXAppendLayerTree(NSMutableString *out, CALayer *layer, int depth, int *budget) {
+              if (!layer || *budget <= 0 || depth > 6) return;
+              (*budget)--;
+              CATransform3D transform = layer.transform;
+              double angle = atan2(transform.m12, transform.m11) * 180.0 / M_PI;
+              NSString *indent = [@"" stringByPaddingToLength:(NSUInteger)(depth * 2) withString:@" " startingAtIndex:0];
+              NSArray *stock = objc_getAssociatedObject(layer, &kLBXStockKey);
+              NSString *stockText = stock.count == 5 ? [NSString stringWithFormat:@" stock-before-theme={%.1f, %.1f} anchor-y=%.4f",
+                                                        [stock[0] doubleValue], [stock[1] doubleValue], [stock[3] doubleValue]] : @"";
+              [out appendFormat:@"%@%@ bounds=%@ pos=%@ anchor=%@ rot=%.1f alpha=%.2f hidden=%d scale=%g contents=%@%@\n",
+               indent, NSStringFromClass([layer class]), NSStringFromCGRect(layer.bounds), NSStringFromCGPoint(layer.position),
+               NSStringFromCGPoint(layer.anchorPoint), angle, layer.opacity, layer.hidden, layer.contentsScale, LBXLayerContents(layer),
+               stockText];
+              for (CALayer *sub in [layer.sublayers copy]) LBXAppendLayerTree(out, sub, depth + 1, budget);
+          }
+
+          static void LBXSnapshotClockView(UIView *view, NSString *when) {
+              @try {
+                  NSMutableString *out = [NSMutableString string];
+                  NSMutableArray *chain = [NSMutableArray array];
+                  for (UIView *up = view; up && chain.count < 8; up = up.superview) [chain addObject:NSStringFromClass([up class])];
+                  [out appendFormat:@"\n== Clock icon view %@, %@ ==\n", when, [NSDate date]];
+                  [out appendFormat:@"frame=%@ window=%@ inside: %@\n", NSStringFromCGRect(view.frame),
+                   view.window ? NSStringFromClass([view.window class]) : @"none", [chain componentsJoinedByString:@" < "]];
+                  int layerBudget = 40;
+                  LBXAppendLayerTree(out, view.layer, 0, &layerBudget);
+                  @synchronized (gLock) {
+                      if (gClockSnapshots.count < 10) [gClockSnapshots addObject:out];
+                  }
+              } @catch (NSException *exception) {
+              }
+          }
+
+          static NSString *LBXClockThemeText(void) {
+              NSMutableString *out = [NSMutableString string];
+              [out appendFormat:@"Clock theming: %@\n", gClockThemeOn ? @"on" : @"off"];
+              [out appendFormat:@"Status: %@\n", gClockStatus];
+              [out appendFormat:@"Size mode: %@ (clock.txt: size stock or size face)\n", gClockSizeMode];
+              [out appendFormat:@"View hook: %@. Clock icon views seen on screen: %d\n", gClockHookStatus, gClockSeen];
+              [out appendFormat:@"Face: icon image requests %d, themed %d. Hands and dots: layers changed %d times.\n",
+               gClockFaceCalls, gClockFaceThemed, gClockHandsApplied];
+              NSDictionary *index = LBXClockIndex();
+              [out appendFormat:@"Enabled LumenBoard themes: %@\n", gClockThemes.count ? [gClockThemes componentsJoinedByString:@", "] : @"(none)"];
+              [out appendFormat:@"Files for SpringBoard in those themes: %lu\n", (unsigned long)index.count];
+              for (NSString *part in @[@"face", @"hours", @"minutes", @"seconds", @"blackdot", @"reddot"]) {
+                  NSDictionary *info = gClockThemeOn ? LBXClockPart(part) : nil;
+                  UIImage *image = info[@"image"];
+                  if (!image) {
+                      [out appendFormat:@"  %@: no theme file used (none found, or off), the stock one stays\n", part];
+                      continue;
+                  }
+                  if ([part isEqualToString:@"face"]) {
+                      [out appendFormat:@"  %@: %@\n      %zux%zu px, scale %g: drawn into the stock icon's own shape (destination-in)\n", part, info[@"path"],
+                       CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage), image.scale];
+                      continue;
+                  }
+                  NSString *sizing = nil;
+                  @synchronized (gLock) {
+                      sizing = gClockSizing[part];
+                  }
+                  [out appendFormat:@"  %@: %@\n      %zux%zu px, scale %g, clock.txt size factor %g, the picture's own turning point (%.3f, %.3f): %@\n      used: %@\n",
+                   part, info[@"path"], CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage), image.scale,
+                   [info[@"scale"] doubleValue], [info[@"pivotX"] doubleValue], [info[@"pivotY"] doubleValue], info[@"note"],
+                   sizing ?: @"(nothing applied yet: no Clock icon was laid out so far)"];
+              }
+              return out;
+          }
+
+          static void LBXWriteClockSurvey(void) {
+              @try {
+                  NSArray *snapshots = nil;
+                  @synchronized (gLock) {
+                      snapshots = [gClockSnapshots copy];
+                  }
+                  NSMutableString *out = [NSMutableString stringWithFormat:@"LumenBoard Resources %@ Clock theming log\n", LBX_VERSION];
+                  [out appendString:LBXClockThemeText()];
+                  [out appendString:@"\nThe Clock icon's layers: five hand and dot layers inside the icon, as they are after the theming.\n"];
+                  for (NSString *text in snapshots) [out appendString:text];
+                  [out writeToFile:LBX_DIR @"/survey-clock.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              } @catch (NSException *exception) {
+              }
+          }
+
+          // Called after every layout of a Clock icon view; only the first three views that are on screen are looked at.
+          static void LBXClockViewDidLayout(UIView *view) {
+              if (gClockSeen >= 3) return;
+              @try {
+                  if (!view.window) return;
+                  @synchronized (gLock) {
+                      if ([gClockViews containsObject:view]) return;
+                      [gClockViews addObject:view];
+                      gClockSeen++;
+                  }
+                  __weak UIView *weakView = view;
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      UIView *strongView = weakView;
+                      if (!strongView) return;
+                      LBXSnapshotClockView(strongView, @"at first layout");
+                      LBXWriteClockSurvey();
+                  });
+              } @catch (NSException *exception) {
+              }
+          }
+
+          static void LBXSnapshotAllClockViews(NSString *when) {
+              NSArray *views = nil;
+              @synchronized (gLock) {
+                  views = gClockViews.allObjects;
+              }
+              for (UIView *view in views) LBXSnapshotClockView(view, when);
+              LBXWriteClockSurvey();
+          }
+
+          // Two more looks at the same views, 55 seconds apart, so the log also shows the hands moving.
+          static void LBXScheduleClockSurvey(void) {
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  LBXSnapshotAllClockViews(@"after 15 s");
+              });
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 70 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  LBXSnapshotAllClockViews(@"after 70 s");
+              });
+          }
+
+          #pragma mark - Report (this is what to send back if icons don't change)
+
+          static NSString *LBXBuildReport(void) {
+              NSMutableString *report = [NSMutableString string];
+              [report appendFormat:@"LumenBoardResources %@ in %@, %@\n", LBX_VERSION, gProc, [NSDate date]];
+              [report appendFormat:@"active=%d settingsFallback=%d bundleIDs=%lu uiFiles=%lu settingsFiles=%lu\n",
+               (int)gActive, (int)gSettings, (unsigned long)gBundleIndex.count,
+               (unsigned long)gUIIndex.count, (unsigned long)gPrefsIndex.count];
+              @synchronized (gLock) {
+                  [report appendFormat:@"lookups: %d themed, %d not themed\n", gHits, gMisses];
+                  NSArray *ids = [gBundleCounts keysSortedByValueUsingComparator:^NSComparisonResult(id a, id b) {
+                      return [b compare:a];
+                  }];
+                  NSMutableArray *top = [NSMutableArray array];
+                  for (NSString *bundleID in ids) {
+                      if (top.count >= 25) break;
+                      [top addObject:[NSString stringWithFormat:@"%@=%@", bundleID, gBundleCounts[bundleID]]];
+                  }
+                  [report appendFormat:@"bundles that asked for images: %@\n", top.count ? [top componentsJoinedByString:@", "] : @"none"];
+                  [report appendString:@"\nSTART-UP\n"];
+                  for (NSString *line in gBootLines) [report appendFormat:@"%@\n", line];
+                  [report appendString:@"\nTHEMED\n"];
+                  for (NSString *line in gHitLines) [report appendFormat:@"%@\n", line];
+                  [report appendString:@"\nNOT THEMED (Settings related)\n"];
+                  for (NSString *line in gMissLines) [report appendFormat:@"%@\n", line];
+                  if (gRowTheming) {
+                      [report appendFormat:@"\nsweeps so far: %d\n", gSweepCount];
+                      [report appendFormat:@"\nGRAPHIC ICON HOOK: %@ | calls=%d themed=%d\n", gIconHookStatus, gIconHookCalls, gIconHookThemed];
+                      for (NSString *line in gIconLines) [report appendFormat:@"%@\n", line];
+                      [report appendString:@"\nICON ROWS (title | result | names tried | image | size | view in cell | specifier)\n"];
+                      for (NSString *line in gRowLines) [report appendFormat:@"%@\n", line];
+                      [report appendString:@"\nOTHER SMALL IMAGES (not inside a row, or no title found)\n"];
+                      for (NSString *line in gOrphanLines) [report appendFormat:@"%@\n", line];
+                      [report appendString:@"\nVIEW STATS (distinct snapshots)\n"];
+                      for (NSString *text in gStatsTexts) [report appendFormat:@"%@\n", text];
+                      [report appendString:@"\nSWIFTUI CELLS (accessibility and view structure)\n"];
+                      for (NSString *text in gSwiftTexts) [report appendFormat:@"%@\n", text];
+                      [report appendString:@"\nCELL TREES (first rows)\n"];
+                      for (NSString *tree in gTreeLines) [report appendFormat:@"%@\n", tree];
+                      [report appendString:@"\nICON METHODS AND CLASSES\n"];
+                      [report appendFormat:@"%@\n", gMethodText ? gMethodText : @"(not collected yet)"];
+                  }
+              }
+              return report;
+          }
+
+          static void LBXPersistReport(void) {
+              @autoreleasepool {
+                  NSString *report = LBXBuildReport();
+                  if (![gProc isEqualToString:@"SpringBoard"]) {
+                      [[NSUserDefaults standardUserDefaults] setObject:report forKey:@"LBXReport"];
+                  }
+                  NSString *path = [NSString stringWithFormat:@"%@/report-%@.txt", LBX_DIR, gProc];
+                  [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              }
+          }
+
+          // Sweeps the screen twice a second for the first 15 minutes (main thread) and writes the report soon
+          // after something new was learned.
+          static void LBXScheduleReports(void) {
+              gSweepTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+              dispatch_source_set_timer(gSweepTimer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                                        NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
+              dispatch_source_set_event_handler(gSweepTimer, ^{
+                  gSweepCount++;
+                  LBXSweepAll();
+                  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                  BOOL early = (gSweepCount == 6 || gSweepCount == 16);
+                  if ((gDirty && now - gLastPersist > 4.0) || early) {
+                      gDirty = NO;
+                      gLastPersist = now;
+                      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                          LBXPersistReport();
+                      });
+                  }
+                  if (gSweepCount >= 1800) dispatch_source_cancel(gSweepTimer);
+              });
+              dispatch_resume(gSweepTimer);
+          }
+
+          #pragma mark - Hooks
+
+          %hook UIImage
+
+          + (UIImage *)imageNamed:(NSString *)name {
+              UIImage *themed = LBXThemedImage(nil, name, nil);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          + (UIImage *)imageNamed:(NSString *)name inBundle:(NSBundle *)bundle compatibleWithTraitCollection:(UITraitCollection *)traits {
+              UIImage *themed = LBXThemedImage(bundle, name, traits);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          + (UIImage *)imageNamed:(NSString *)name inBundle:(NSBundle *)bundle withConfiguration:(UIImageConfiguration *)configuration {
+              UIImage *themed = LBXThemedImage(bundle, name, configuration.traitCollection);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          + (UIImage *)imageWithContentsOfFile:(NSString *)path {
+              UIImage *themed = LBXThemedFileImage(path);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          %end
+
+          %hook NSBundle
+
+          - (NSString *)pathForResource:(NSString *)name ofType:(NSString *)ext {
+              NSString *themed = LBXThemedBundlePath(self, name, ext, nil);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          - (NSString *)pathForResource:(NSString *)name ofType:(NSString *)ext inDirectory:(NSString *)subpath {
+              NSString *themed = LBXThemedBundlePath(self, name, ext, subpath);
+              if (themed) return themed;
+              return %orig;
+          }
+
+          - (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)ext {
+              NSString *themed = LBXThemedBundlePath(self, name, ext, nil);
+              if (themed) return [NSURL fileURLWithPath:themed];
+              return %orig;
+          }
+
+          - (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)ext subdirectory:(NSString *)subpath {
+              NSString *themed = LBXThemedBundlePath(self, name, ext, subpath);
+              if (themed) return [NSURL fileURLWithPath:themed];
+              return %orig;
+          }
+
+          %end
+
+          %hook UIImageView
+
+          - (void)setImage:(UIImage *)image {
+              UIImage *themed = gRowTheming ? LBXThemedRowImage(self, image) : nil;
+              UIImage *use = themed ?: image;
+              %orig(use);
+          }
+
+          %end
+
+          // 0.4.0: the Clock icon. Class methods make the face image, instance methods set up the hands and dots.
+          %group LBXClock
+
+          %hook SBHClockApplicationIconImageView
+
+          + (UIImage *)makeIconImageWithImageInfo:(LBXIconImageInfo)info imageAppearance:(id)appearance options:(NSUInteger)options {
+              UIImage *image = %orig;
+              return LBXClockFace(image);
+          }
+
+          + (UIImage *)iconImageWithImageInfo:(LBXIconImageInfo)info imageAppearance:(id)appearance options:(NSUInteger)options {
+              UIImage *image = %orig;
+              return LBXClockFace(image);
+          }
+
+          - (void)layoutSubviews {
+              %orig;
+              LBXClockHands(self);
+              LBXClockViewDidLayout((UIView *)self);
+          }
+
+          - (void)resetForegroundLayers {
+              %orig;
+              LBXClockHands(self);
+          }
+
+          - (void)applyMetrics:(const void *)metrics {
+              %orig;
+              LBXClockHands(self);
+          }
+
+          - (void)_updateUnanimatedWithComponents:(id)components {
+              %orig;
+              LBXClockHands(self);
+          }
+
+          - (void)_timerFiredWithComponents:(id)components flags:(NSUInteger)flags {
+              %orig;
+              LBXClockHands(self);
+          }
+
+          %end
+
+          %end
+
+          %ctor {
+              @autoreleasepool {
+                  gProc = NSProcessInfo.processInfo.processName ?: @"?";
+                  gLock = [[NSObject alloc] init];
+                  gBootLines = [NSMutableArray array];
+                  gHitLines = [NSMutableArray array];
+                  gMissLines = [NSMutableArray array];
+                  gBundleCounts = [NSMutableDictionary dictionary];
+                  gSeen = [NSMutableSet set];
+                  gImageCache = [[NSCache alloc] init];
+                  gImageCache.countLimit = 800;
+                  gPathBundleCache = [[NSCache alloc] init];
+                  gPathBundleCache.countLimit = 200;
+
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  [fm createDirectoryAtPath:LBX_DIR withIntermediateDirectories:YES attributes:nil error:nil];
+                  gLogQueue = dispatch_queue_create("lumenext.resources.log", DISPATCH_QUEUE_SERIAL);
+
+                  BOOL isSpringBoard = [gProc isEqualToString:@"SpringBoard"];
+                  gSettings = [gProc isEqualToString:@"Preferences"];
+
+                  if ([fm fileExistsAtPath:LBX_DISABLE]) {
+                      LBXLog(@"disabled: the file 'disable' exists, doing nothing");
+                  } else {
+                      gTrace = [fm fileExistsAtPath:LBX_TRACE];
+                      gWatch = isSpringBoard;
+                      if (isSpringBoard && ![fm fileExistsAtPath:LBX_LIST]) {
+                          [LBX_DEFAULT_LIST writeToFile:LBX_LIST atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                      }
+                      if (isSpringBoard && ![fm fileExistsAtPath:LBX_DIR @"/exclude.txt"]) {
+                          NSString *starter = @"# Rows that keep their original icon even when a theme has one for them.\n"
+                                               @"# One name per line, as shown in Settings (capitals and punctuation do not matter). Example:\n"
+                                               @"# About\n";
+                          [starter writeToFile:LBX_DIR @"/exclude.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                      }
+
+                      NSArray *names = LBXReadList();
+                      LBXLog(@"%@ start in %@: %lu themes listed%@", LBX_VERSION, gProc, (unsigned long)names.count,
+                             gTrace ? @", trace on" : @"");
+                      LBXBuildIndex(names);
+                      if (isSpringBoard) {
+                          LBXLogLumenBoardFiles();
+                          dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                              LBXWriteSurvey();
+                          });
+                          // look at what SpringBoard asks for while it draws the Home Screen, then stop looking
+                          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC),
+                                         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                              LBXWriteSpringBoardSurvey();
+                          });
+                          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_SEC),
+                                         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                              gWatch = NO;
+                              LBXWriteSpringBoardSurvey();
+                          });
+                          if (NSClassFromString(@"SBHClockApplicationIconImageView")) {
+                              gClockViews = [NSHashTable weakObjectsHashTable];
+                              gClockSnapshots = [NSMutableArray array];
+                              LBXClockSetup();
+                              %init(LBXClock);
+                              gClockHookStatus = @"installed";
+                          } else {
+                              gClockHookStatus = @"class SBHClockApplicationIconImageView not found";
+                          }
+                          LBXScheduleClockSurvey();
+                      }
+
+                      // SpringBoard has no use for a pack that only holds Settings files, so it stays untouched then.
+                      BOOL settingsOnly = YES;
+                      for (NSString *bundleID in gBundleIndex) {
+                          if ([bundleID rangeOfString:@"preferences"].location == NSNotFound) settingsOnly = NO;
+                      }
+                      if (isSpringBoard) {
+                          gActive = gUIIndex.count > 0 || (gBundleIndex.count > 0 && !settingsOnly);
+                      } else {
+                          gActive = gBundleIndex.count > 0 || gUIIndex.count > 0;
+                      }
+                      LBXLog(@"%@", gActive ? @"active" : @"inactive: nothing in the listed themes applies to this process");
+                      gRowTheming = gActive && gSettings && gPrefsIndex.count > 0;
+                      if (gRowTheming) {
+                          gRowLines = [NSMutableArray array];
+                          gRowTitles = [NSMutableSet set];
+                          gTreeLines = [NSMutableArray array];
+                          gOrphanLines = [NSMutableArray array];
+                          gOrphanKeys = [NSMutableSet set];
+                          gStatsTexts = [NSMutableArray array];
+                          gIconIDs = [NSMutableSet set];
+                          gIconLines = [NSMutableArray array];
+                          gSwiftTexts = [NSMutableArray array];
+                          LBXReadExclusions();
+                          LBXBuildStemTable();
+                          LBXLog(@"row names kept stock (exclude.txt): %lu", (unsigned long)gExcluded.count);
+                          LBXInstallIconHook();
+                          LBXLog(@"icon hook: %@", gIconHookStatus);
+                          LBXLog(@"row icons: on, %lu icon names in the theme's Settings folders", (unsigned long)gStemByKey.count);
+                      }
+                      gBooting = NO;
+
+                      if (!isSpringBoard) LBXScheduleReports();
+                      if (gActive || gTrace || gWatch) {
+                          %init;
+                      }
+                  }
+                  gBooting = NO;
+              }
+          }
+          LBX_EOF
+          cat > lbx/README.md <<'LBX_EOF'
+          # LumenBoard Resources (prototype 0.4.0)
+
+          Adds the two non-icon theme folders that LumenBoard does not read:
+
+          - `Bundles/<bundle id>/...`  files that replace images inside a system bundle (Settings icons, docks, badges)
+          - `UIImages/<name>.png`      replacements for UIKit images by name
+
+          It is aimed at the Settings app. SpringBoard is only touched when a listed theme has files for it.
+
+          0.3.0: the Settings rows on current iOS do not ask for their icons by name, so Settings now also swaps the
+          icon-sized image in each row by matching the row title ("Wi-Fi") with the icon file names found in the
+          theme's Settings folders. `report-Preferences.txt` lists every row it saw (title, what its image was, whether
+          it matched) and every icon file name of the theme, which is what the next version will be built from.
+          0.3.1: rows are also matched by the last part of their `iconUTTypeIdentifier` and by their specifier id, the
+          alias list follows the theme's real file names, and the report (kept up to date every few seconds) also
+          lists icon-sized images that are not inside a row and which view classes make up the screen.
+          0.3.2: the main Settings list on iPadOS 18 is SwiftUI, so its icons never pass through an image view. A hook on
+          `+[UIImage _iconForTypeIdentifier:format:scale:]` (installed only if the method has exactly the expected
+          signature) now swaps the system's `com.apple.graphic-icon.*` icons at the place they are made, and the report
+          says whether that hook was installed and called. SwiftUI list cells are probed and, when their title can be read
+          through accessibility, their icon layer is replaced directly.
+          0.3.3: images inside search fields, navigation bars, toolbars and tab bars are left alone.
+          0.3.4: the rows of the Settings sidebar (a SwiftUI list) give no text at all, so the group "Airplane Mode ... VPN"
+          and the group "General ... Wallpaper" are named by their position in the list (only when the list has exactly
+          that shape) and their icon layer is replaced. A guarded hook covers `+[UIImage ps_synchronousIconWithTypeIdentifier:]`.
+          Back-button chevrons are left alone. The report lists the IconServices methods that exist, to find the real
+          source of the sidebar icons.
+          0.3.5: About no longer borrows the theme's "icon-about". When two themes spell an icon name differently the theme
+          higher in themes.txt wins. `exclude.txt` (next to themes.txt, created on first start) lists rows, one name per
+          line as shown in Settings, that keep their original icon.
+          0.3.6: SpringBoard writes `survey.txt` next to themes.txt after every respring: a read-only look at LumenBoard's
+          Config.plist and IconMap.plist and at the folders of the themes LumenBoard has enabled. It changes nothing.
+          0.3.7: for about a minute and a half after every respring SpringBoard notes (never replaces) which images it asks
+          for, and writes `survey-springboard.txt`: the lookups that mention clock/calendar, which of them an enabled theme
+          has a file for, and the classes and methods that draw the Clock and Calendar icons. Theme files made only for the
+          iPhone (`name@2x~iphone.png`) are tried on the iPad as a last resort.
+          0.3.8: the 0.3.7 survey showed that the Clock icon's dial, hands and dots are never asked for by file name on this
+          iPadOS (the only Clock lookup is `ClockIconNumbers60`, which no theme has), so they are drawn in code. SpringBoard now
+          also writes `survey-clock.txt` (read-only): the methods, instance variables and properties of the classes behind the
+          Clock and Calendar icons, and the layer tree of the first Clock icon views on screen at first layout and again after
+          15 and 70 seconds. Nothing is replaced yet.
+          0.4.0: themes the Clock icon. SpringBoard draws it from one face image and five layers (hour, minute and second hand,
+          two dots), so the enabled LumenBoard themes' `ClockIconBackgroundSquare`, `ClockIconHourHand`, `ClockIconMinuteHand`,
+          `ClockIconSecondHand`, `ClockIconBlackDot` and `ClockIconRedDot` (in `Bundles/*springboard*`, first theme wins) are put
+          there. The face keeps the stock icon's rounded shape. Where a hand turns is worked out from its image; `clock.txt`
+          (created on the first start) moves a pivot or resizes a part. `clock-off` switches the Clock theming off, and it
+          switches itself off if SpringBoard ends twice in a row soon after it began (delete `clock-pending` to try again).
+          0.4.1: Clock fixes. The face was drawn with a call that ignores the blend mode, so the stock face lay over the theme's and the
+          theme's square plate showed in the four corners (it now takes the stock icon's shape). The hands and dots were used at their own
+          point size, which is far too big for the Parashit White pictures; each part now keeps the size and turning point of the stock
+          layer and only gets the theme's picture. `clock.txt` can say `size face` to size the parts like the theme's own face instead, and
+          `survey-clock.txt` tells for every part which of the two was used and the numbers behind it.
+          Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
+          called "Battery") can get that icon too.
+
+          Images only (png, jpg, gif). Not handled: `AnemoneEffects` (LumenBoard 1.1.0+ does those itself),
+          `Folders/`, fonts, labels, status bar, plists, material recipes.
+
+          Everything lives in `/var/jb/var/mobile/Library/LumenBoardResources/`:
+
+          - `themes.txt`             theme folders to read, top = highest priority (created on first respring, edit it)
+          - `log.txt`                what was found inside each theme and what got applied
+          - `report-Preferences.txt` what the Settings app looked up and what got themed (if Settings may write there)
+          - `survey-clock.txt`        (SpringBoard) which file every Clock part used, where it turns, and the Clock icon's layers
+          - `clock.txt`               optional: move a hand's pivot, resize a Clock part or choose `size face` (a template is written on the first start)
+          - `clock-off`               create an empty file with this name to keep the stock Clock icon
+          - `clock-pending`           written while the Clock theming starts; if it is left behind twice, the Clock theming stays off
+          - `trace`                  create an empty file with this name to log every image lookup (debugging only)
+          - `disable`                create an empty file with this name to switch the tweak off
+
+          If the Settings icons do not change: open Settings, wait about 15 seconds, then send
+          `report-Preferences.txt`, or the value of the key `LBXReport` in
+          `/var/mobile/Library/Preferences/com.apple.Preferences.plist`.
+
+          Build: `make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless` with Theos,
+          or run the GitHub Actions workflow and download the .deb it produces.
+          LBX_EOF
+
+      - name: Install Theos
+        run: |
+          brew install ldid dpkg make xz
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build rootless package
+        working-directory: lbx
+        run: gmake package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumenBoardResources-deb
+          path: lbx/packages/*.deb
+
+      - name: Publish the .deb as a release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest lbx/packages/*.deb --title "LumenBoard Resources, latest build" --notes "Built from commit ${GITHUB_SHA}" --target "${GITHUB_SHA}"
