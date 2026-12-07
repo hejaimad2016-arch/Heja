@@ -1,0 +1,1108 @@
+name: HideAccountSuggestions
+
+# Builds the HideAccountSuggestions tweak (.deb) on GitHub's Mac runner.
+# Put this file in .github/workflows/hideaccountsuggestions.yml (open that folder first,
+# then Add file > Upload files). It builds by itself on upload; later, run it
+# from the Actions tab (Run workflow). The .deb is in the run's Artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      scheme:
+        description: "Package type (rootless = Dopamine / palera1n rootless)"
+        type: choice
+        default: rootless
+        options:
+          - rootless
+          - rootful
+  push:
+    paths:
+      - ".github/workflows/hideaccountsuggestions.yml"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Install build tools
+        run: brew install ldid xz dpkg
+
+      - name: Install Theos and an iOS SDK
+        run: |
+          set -e
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          SDK_DIR="$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk"
+          if [ ! -d "$SDK_DIR" ]; then
+            SDK_DIR=$(ls -d "$RUNNER_TEMP"/sdks/iPhoneOS*.sdk | sort -V | tail -n 1)
+          fi
+          SDK_VER=$(basename "$SDK_DIR" | sed -E 's/iPhoneOS([0-9.]+)\.sdk/\1/')
+          mkdir -p "$HOME/theos/sdks"
+          cp -R "$SDK_DIR" "$HOME/theos/sdks/"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "SDK_VER=$SDK_VER" >> "$GITHUB_ENV"
+          echo "Using iOS SDK $SDK_VER"
+
+      - name: Write the tweak
+        run: |
+          set -e
+          mkdir -p HideAccountSuggestions
+          cd HideAccountSuggestions
+          printf 'TARGET := iphone:clang:%s:15.0\n' "$SDK_VER" > Makefile
+          cat >> Makefile <<'HAS_EOF'
+          ARCHS = arm64 arm64e
+          INSTALL_TARGET_PROCESSES = Preferences
+
+          include $(THEOS)/makefiles/common.mk
+
+          TWEAK_NAME = HideAccountSuggestions
+
+          HideAccountSuggestions_FILES = Tweak.x
+          HideAccountSuggestions_CFLAGS = -fobjc-arc -Wno-unused-variable -Wno-deprecated-declarations
+          HideAccountSuggestions_FRAMEWORKS = UIKit
+
+          include $(THEOS_MAKE_PATH)/tweak.mk
+          HAS_EOF
+          cat > control <<'HAS_EOF'
+          Package: com.user.hideaccountsuggestions
+          Name: HideAccountSuggestions
+          Version: 0.3.0
+          Architecture: iphoneos-arm
+          Description: Hides the "Apple Account Suggestions" row in Settings
+          Maintainer: user
+          Author: user
+          Section: Tweaks
+          Depends: mobilesubstrate
+          HAS_EOF
+          cat > HideAccountSuggestions.plist <<'HAS_EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>Filter</key>
+              <dict>
+                  <key>Bundles</key>
+                  <array>
+                      <string>com.apple.Preferences</string>
+                  </array>
+              </dict>
+          </dict>
+          </plist>
+          HAS_EOF
+          cat > Tweak.x <<'HAS_EOF'
+          // HideAccountSuggestions 0.3.0
+          //
+          // Hides the "Apple Account Suggestions" row (the one with the red badge, right
+          // under your name) at the top of the Settings list. Runs only inside Settings.
+          //
+          // Ways it finds the row:
+          //  1. By its specifier (the row's description inside Settings' own list data).
+          //  2. By the text it shows (also works when the list class is not the usual one).
+          // Once found, the row is hidden at once. In the top-level list its height is
+          // also collapsed and the row is removed from the list data, the way Settings
+          // itself would remove it.
+          //
+          // Report: when Settings is opened, a black report page pops up after a few
+          // seconds (buttons: Copy report, Close, Don't show again). A screenshot of the
+          // top of it is enough for whoever is helping you fix the tweak. The same text
+          // is saved as HideAccountSuggestions-report.txt next to the log.
+          //
+          // Log: HideAccountSuggestions.log in /var/mobile (or, if Settings may not write
+          // there, in Settings' temp or Documents folder).
+
+          #import <UIKit/UIKit.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #import <sys/utsname.h>
+
+          static NSString *const kHASVersion = @"0.3.0";
+
+          static char kHASHiddenSetKey;    // per list controller: rows hidden because of their text
+          static char kHASCellHiddenKey;   // per cell: hidden by the list-controller path
+          static char kHASGenericKey;      // per cell: hidden by the text path
+          static char kHASSpecMatchKey;    // per specifier: cached "is the suggestions row" answer
+
+          static BOOL gRootFound;
+          static BOOL gPurgeHooked;
+          static BOOL gCellHooked;
+          static BOOL gDisplayHooked;
+          static BOOL gHeightHooked;
+          static BOOL gReportScheduled;
+
+          #pragma mark - Logging
+
+          static NSString *HASLogPath(void) {
+              static NSString *path;
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSArray<NSString *> *candidates = @[
+                      @"/var/mobile/HideAccountSuggestions.log",
+                      [NSTemporaryDirectory() stringByAppendingPathComponent:@"HideAccountSuggestions.log"],
+                      [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/HideAccountSuggestions.log"]
+                  ];
+                  for (NSString *candidate in candidates) {
+                      if (![fm fileExistsAtPath:candidate]) {
+                          [fm createFileAtPath:candidate contents:[NSData data] attributes:nil];
+                      }
+                      NSFileHandle *probe = [NSFileHandle fileHandleForWritingAtPath:candidate];
+                      if (probe != nil) {
+                          [probe closeFile];
+                          path = candidate;
+                          break;
+                      }
+                  }
+              });
+              return path;
+          }
+
+          static void HASLog(NSString *format, ...) {
+              static int lines = 0;
+              va_list args;
+              va_start(args, format);
+              NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+              va_end(args);
+              NSLog(@"[HideAccountSuggestions] %@", message);
+              if (lines >= 150) {
+                  return;
+              }
+              lines++;
+              @try {
+                  NSString *path = HASLogPath();
+                  if (path == nil) {
+                      return;
+                  }
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+                  if ([attrs fileSize] > 65536) {
+                      [fm removeItemAtPath:path error:nil];
+                      [fm createFileAtPath:path contents:[NSData data] attributes:nil];
+                  }
+                  NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], message];
+                  NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+                  if (handle != nil) {
+                      [handle seekToEndOfFile];
+                      [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                      [handle closeFile];
+                  }
+              } @catch (NSException *exception) {
+              }
+          }
+
+          #pragma mark - Matching
+
+          // Calls a no-argument getter if the object has it.
+          static id HASSend0(id object, SEL selector) {
+              if (object != nil && [object respondsToSelector:selector]) {
+                  return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+              }
+              return nil;
+          }
+
+          // True for "Apple Account Suggestions", "Apple ID Suggestions" and ids such as
+          // APPLE_ACCOUNT_SUGGESTIONS (letters and digits only, case ignored).
+          static BOOL HASTextMatches(id value) {
+              if (![value isKindOfClass:[NSString class]] || [value length] == 0) {
+                  return NO;
+              }
+              NSCharacterSet *separators = [[NSCharacterSet alphanumericCharacterSet] invertedSet];
+              NSString *flat = [[[(NSString *)value lowercaseString] componentsSeparatedByCharactersInSet:separators] componentsJoinedByString:@""];
+              return [flat containsString:@"accountsuggestions"] || [flat containsString:@"appleidsuggestions"];
+          }
+
+          static BOOL HASSpecifierMatchesUncached(id spec) {
+              id name = HASSend0(spec, @selector(name));
+              if (HASTextMatches(name) || HASTextMatches(HASSend0(spec, @selector(identifier)))) {
+                  return YES;
+              }
+              id properties = HASSend0(spec, @selector(properties));
+              if ([properties isKindOfClass:[NSDictionary class]]) {
+                  for (id value in [(NSDictionary *)properties allValues]) {
+                      if (HASTextMatches(value)) {
+                          return YES;
+                      }
+                      if (value != nil && object_isClass(value) && HASTextMatches(NSStringFromClass((Class)value))) {
+                          return YES;
+                      }
+                  }
+              }
+              return NO;
+          }
+
+          static BOOL HASSpecifierMatches(id spec) {
+              if (spec == nil) {
+                  return NO;
+              }
+              NSNumber *cached = objc_getAssociatedObject(spec, &kHASSpecMatchKey);
+              if (cached != nil) {
+                  return [cached boolValue];
+              }
+              BOOL match = HASSpecifierMatchesUncached(spec);
+              id name = HASSend0(spec, @selector(name));
+              if (match || ([name isKindOfClass:[NSString class]] && [name length] > 0)) {
+                  objc_setAssociatedObject(spec, &kHASSpecMatchKey, @(match), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+              }
+              return match;
+          }
+
+          // The top-level Settings list (PSUIPrefsListController).
+          static BOOL HASIsRoot(id controller) {
+              return controller != nil && [NSStringFromClass([controller class]) containsString:@"PSUIPrefs"];
+          }
+
+          // Fallback for a row whose specifier gives no match: look at the text it shows.
+          static BOOL HASViewTextMatches(UIView *view, int depth) {
+              if (view == nil || depth > 6) {
+                  return NO;
+              }
+              if ([view isKindOfClass:[UILabel class]] && HASTextMatches(((UILabel *)view).text)) {
+                  return YES;
+              }
+              if (HASTextMatches(view.accessibilityLabel)) {
+                  return YES;
+              }
+              for (UIView *subview in view.subviews) {
+                  if (HASViewTextMatches(subview, depth + 1)) {
+                      return YES;
+                  }
+              }
+              return NO;
+          }
+
+          static void HASCollectTexts(UIView *view, int depth, NSMutableArray<NSString *> *out) {
+              if (view == nil || depth > 6 || out.count >= 6) {
+                  return;
+              }
+              if ([view isKindOfClass:[UILabel class]]) {
+                  NSString *text = ((UILabel *)view).text;
+                  if (text.length > 0) {
+                      [out addObject:text];
+                  }
+              }
+              for (UIView *subview in view.subviews) {
+                  HASCollectTexts(subview, depth + 1, out);
+              }
+          }
+
+          #pragma mark - Settings list helpers
+
+          static NSMutableSet *HASHiddenSet(id controller) {
+              NSMutableSet *set = objc_getAssociatedObject(controller, &kHASHiddenSetKey);
+              if (set == nil) {
+                  set = [NSMutableSet set];
+                  objc_setAssociatedObject(controller, &kHASHiddenSetKey, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+              }
+              return set;
+          }
+
+          // The specifier (row description) that stands behind a table row.
+          static id HASSpecifierAt(id controller, NSIndexPath *path) {
+              if (controller == nil || path == nil) {
+                  return nil;
+              }
+              @try {
+                  SEL byPath = @selector(specifierAtIndexPath:);
+                  if ([controller respondsToSelector:byPath]) {
+                      return ((id (*)(id, SEL, id))objc_msgSend)(controller, byPath, path);
+                  }
+                  SEL indexForPath = @selector(indexForIndexPath:);
+                  SEL atIndex = @selector(specifierAtIndex:);
+                  if ([controller respondsToSelector:indexForPath] && [controller respondsToSelector:atIndex]) {
+                      long long index = ((long long (*)(id, SEL, id))objc_msgSend)(controller, indexForPath, path);
+                      return ((id (*)(id, SEL, long long))objc_msgSend)(controller, atIndex, index);
+                  }
+              } @catch (NSException *exception) {
+              }
+              return nil;
+          }
+
+          // Makes the table ask for the row heights again.
+          static void HASRefreshHeights(UITableView *table) {
+              __weak UITableView *weakTable = table;
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  UITableView *strongTable = weakTable;
+                  [strongTable beginUpdates];
+                  [strongTable endUpdates];
+              });
+          }
+
+          // Logs what the first rows look like, so a miss can be diagnosed from the log.
+          static void HASDiagnoseCell(id spec, NSIndexPath *path, UITableViewCell *cell) {
+              static NSMutableSet<NSString *> *seen;
+              if (seen == nil) {
+                  seen = [NSMutableSet set];
+              }
+              if (path.section > 1 || seen.count >= 12) {
+                  return;
+              }
+              NSString *key = [NSString stringWithFormat:@"%ld-%ld", (long)path.section, (long)path.row];
+              if ([seen containsObject:key]) {
+                  return;
+              }
+              [seen addObject:key];
+              NSMutableArray<NSString *> *texts = [NSMutableArray array];
+              HASCollectTexts(cell, 0, texts);
+              HASLog(@"row %@ cell=%@ specifier name=%@ id=%@ texts=[%@]", key, NSStringFromClass([cell class]), HASSend0(spec, @selector(name)), HASSend0(spec, @selector(identifier)), [texts componentsJoinedByString:@" | "]);
+          }
+
+          // Removes the suggestions specifier from the list's own data.
+          static void HASPurge(id controller) {
+              @try {
+                  id specifiers = HASSend0(controller, @selector(specifiers));
+                  SEL removeSelector = @selector(removeSpecifier:animated:);
+                  if (![specifiers isKindOfClass:[NSArray class]] || ![controller respondsToSelector:removeSelector]) {
+                      return;
+                  }
+                  NSArray *snapshot = [NSArray arrayWithArray:(NSArray *)specifiers];
+                  for (id spec in snapshot) {
+                      if (!HASSpecifierMatches(spec)) {
+                          continue;
+                      }
+                      id name = HASSend0(spec, @selector(name));
+                      ((void (*)(id, SEL, id, BOOL))objc_msgSend)(controller, removeSelector, spec, NO);
+                      [HASHiddenSet(controller) removeAllObjects];
+                      HASLog(@"removed specifier \"%@\" from %@", name, NSStringFromClass([controller class]));
+                  }
+              } @catch (NSException *exception) {
+                  HASLog(@"purge error: %@", exception);
+              }
+          }
+
+          static void HASSchedulePurge(id controller) {
+              if (!HASIsRoot(controller)) {
+                  return;
+              }
+              __weak id weakController = controller;
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  id strongController = weakController;
+                  if (strongController != nil) {
+                      HASPurge(strongController);
+                  }
+              });
+          }
+
+          // A row has to be collapsed when its specifier matches, or when it was hidden
+          // earlier because of its text.
+          static BOOL HASShouldCollapse(id controller, NSIndexPath *path) {
+              @try {
+                  if (path == nil) {
+                      return NO;
+                  }
+                  if (HASSpecifierMatches(HASSpecifierAt(controller, path))) {
+                      return YES;
+                  }
+                  return [HASHiddenSet(controller) containsObject:path];
+              } @catch (NSException *exception) {
+              }
+              return NO;
+          }
+
+          static void HASProcessCell(id controller, UITableView *table, NSIndexPath *path, UITableViewCell *cell) {
+              @try {
+                  if (controller == nil || table == nil || path == nil || ![cell isKindOfClass:[UITableViewCell class]]) {
+                      return;
+                  }
+                  id spec = HASSpecifierAt(controller, path);
+                  HASDiagnoseCell(spec, path, cell);
+
+                  BOOL viaSpec = HASSpecifierMatches(spec);
+                  BOOL viaLabel = !viaSpec && path.section <= 1 && HASViewTextMatches(cell, 0);
+                  NSMutableSet *labelHidden = HASHiddenSet(controller);
+                  BOOL wasInSet = [labelHidden containsObject:path];
+                  BOOL flagged = objc_getAssociatedObject(cell, &kHASCellHiddenKey) != nil;
+
+                  if (viaSpec || viaLabel) {
+                      cell.hidden = YES;
+                      cell.clipsToBounds = YES;
+                      if (viaLabel && !wasInSet) {
+                          [labelHidden addObject:path];
+                      }
+                      if (!flagged) {
+                          objc_setAssociatedObject(cell, &kHASCellHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                          HASLog(@"hiding row (%ld,%ld) found by %@", (long)path.section, (long)path.row, viaSpec ? @"specifier" : @"label text");
+                          HASRefreshHeights(table);
+                          if (viaSpec) {
+                              HASSchedulePurge(controller);
+                          }
+                      }
+                  } else {
+                      // Table cells are reused: undo our change if this cell shows another row now.
+                      if (flagged) {
+                          cell.hidden = NO;
+                          objc_setAssociatedObject(cell, &kHASCellHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                      }
+                      if (wasInSet) {
+                          [labelHidden removeObject:path];
+                          HASRefreshHeights(table);
+                      }
+                  }
+              } @catch (NSException *exception) {
+                  HASLog(@"cell error: %@", exception);
+              }
+          }
+
+          static void HASDumpSpecifiers(id controller) {
+              id specifiers = HASSend0(controller, @selector(specifiers));
+              if (![specifiers isKindOfClass:[NSArray class]]) {
+                  HASLog(@"root list has no specifiers array");
+                  return;
+              }
+              NSUInteger index = 0;
+              for (id spec in (NSArray *)specifiers) {
+                  if (index >= 14) {
+                      break;
+                  }
+                  HASLog(@"spec %lu name=%@ id=%@", (unsigned long)index, HASSend0(spec, @selector(name)), HASSend0(spec, @selector(identifier)));
+                  index++;
+              }
+          }
+
+          static void HASControllerAppeared(id controller) {
+              static int reported = 0;
+              BOOL root = HASIsRoot(controller);
+              if (reported < 8) {
+                  reported++;
+                  HASLog(@"appeared: %@ (root list: %@)", NSStringFromClass([controller class]), root ? @"yes" : @"no");
+              }
+              if (!root) {
+                  return;
+              }
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  HASDumpSpecifiers(controller);
+              });
+              HASSchedulePurge(controller);
+          }
+
+          static BOOL HASHasMethod(Class cls, SEL selector) {
+              return cls != Nil && class_getInstanceMethod(cls, selector) != NULL;
+          }
+
+          #pragma mark - Text path: find the row by what it shows
+
+          static void HASResetCell(UIView *cell) {
+              if (objc_getAssociatedObject(cell, &kHASGenericKey) != nil) {
+                  cell.hidden = NO;
+                  objc_setAssociatedObject(cell, &kHASGenericKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+              }
+              if (objc_getAssociatedObject(cell, &kHASCellHiddenKey) != nil) {
+                  cell.hidden = NO;
+                  objc_setAssociatedObject(cell, &kHASCellHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+              }
+          }
+
+          static void HASCheckLabel(UILabel *label) {
+              @try {
+                  if (label.window == nil) {
+                      return;
+                  }
+                  NSString *text = label.text;
+                  if (text.length < 10 || text.length > 60) {
+                      return;
+                  }
+                  if ([text rangeOfString:@"uggestion" options:NSCaseInsensitiveSearch].location == NSNotFound || !HASTextMatches(text)) {
+                      return;
+                  }
+                  UIView *view = label;
+                  while (view != nil && ![view isKindOfClass:[UITableViewCell class]] && ![view isKindOfClass:[UICollectionViewCell class]]) {
+                      view = view.superview;
+                  }
+                  if (view == nil || objc_getAssociatedObject(view, &kHASGenericKey) != nil) {
+                      return;
+                  }
+                  view.hidden = YES;
+                  view.clipsToBounds = YES;
+                  objc_setAssociatedObject(view, &kHASGenericKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                  HASLog(@"hiding %@ through its text", NSStringFromClass([view class]));
+              } @catch (NSException *exception) {
+              }
+          }
+
+          #pragma mark - Report
+
+          static void HASAppend(NSMutableString *report, NSString *format, ...) {
+              va_list args;
+              va_start(args, format);
+              NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+              va_end(args);
+              if (report.length < 14000) {
+                  [report appendString:line];
+                  [report appendString:@"\n"];
+              }
+          }
+
+          static NSString *HASClip(id value, NSUInteger limit) {
+              NSString *text = [value isKindOfClass:[NSString class]] ? (NSString *)value : [value description];
+              if (text == nil) {
+                  return @"(nil)";
+              }
+              if (text.length > limit) {
+                  return [[text substringToIndex:limit] stringByAppendingString:@"..."];
+              }
+              return text;
+          }
+
+          static NSString *HASViewLine(UIView *view) {
+              NSMutableString *line = [NSMutableString stringWithString:NSStringFromClass([view class])];
+              if (view.hidden) {
+                  [line appendString:@" hidden"];
+              }
+              if ([view isKindOfClass:[UILabel class]]) {
+                  NSString *text = ((UILabel *)view).text;
+                  if (text.length > 0) {
+                      [line appendFormat:@" text=\"%@\"", HASClip(text, 60)];
+                  }
+              }
+              return line;
+          }
+
+          static NSArray<UIWindow *> *HASWindows(void) {
+              NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+              for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                  if ([scene isKindOfClass:[UIWindowScene class]]) {
+                      [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
+                  }
+              }
+              if (windows.count == 0) {
+                  [windows addObjectsFromArray:[UIApplication sharedApplication].windows];
+              }
+              return windows;
+          }
+
+          static void HASDumpController(UIViewController *controller, int depth, NSMutableString *report, NSMutableArray *lists) {
+              if (controller == nil || depth > 7) {
+                  return;
+              }
+              NSString *indent = [@"" stringByPaddingToLength:(NSUInteger)(depth * 2) withString:@" " startingAtIndex:0];
+              HASAppend(report, @"%@%@%@", indent, NSStringFromClass([controller class]), [controller isViewLoaded] ? @"" : @" (view not loaded)");
+              if ([controller respondsToSelector:@selector(specifiers)]) {
+                  [lists addObject:controller];
+              }
+              for (UIViewController *child in controller.childViewControllers) {
+                  HASDumpController(child, depth + 1, report, lists);
+              }
+              if (controller.presentedViewController != nil) {
+                  HASDumpController(controller.presentedViewController, depth + 1, report, lists);
+              }
+          }
+
+          // One walk over a window: labels that mention suggestions (the best match first),
+          // lists, and SwiftUI-like hosting views.
+          static void HASScan(UIView *view, int depth, int *budget, NSMutableArray<UIView *> *labels, NSMutableArray<UIView *> *lists, NSMutableArray<UIView *> *hosts) {
+              if (view == nil || depth > 40 || *budget <= 0) {
+                  return;
+              }
+              (*budget)--;
+              if ([view isKindOfClass:[UILabel class]]) {
+                  NSString *text = ((UILabel *)view).text;
+                  if (text.length > 0 && labels.count < 6 && [text rangeOfString:@"uggestion" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                      if (HASTextMatches(text)) {
+                          [labels insertObject:view atIndex:0];
+                      } else if (labels.count < 4) {
+                          [labels addObject:view];
+                      }
+                  }
+              } else if ([view isKindOfClass:[UITableView class]] || [view isKindOfClass:[UICollectionView class]]) {
+                  if (lists.count < 6) {
+                      [lists addObject:view];
+                  }
+              } else {
+                  NSString *name = NSStringFromClass([view class]);
+                  if (hosts.count < 6 && ([name containsString:@"Hosting"] || [name hasPrefix:@"SwiftUI"])) {
+                      [hosts addObject:view];
+                  }
+              }
+              for (UIView *subview in view.subviews) {
+                  HASScan(subview, depth + 1, budget, labels, lists, hosts);
+              }
+          }
+
+          static void HASDescribeSpecifier(id spec, NSMutableString *report) {
+              if (spec == nil) {
+                  HASAppend(report, @"   specifier: none");
+                  return;
+              }
+              HASAppend(report, @"   specifier: name=%@ id=%@ class=%@", HASClip(HASSend0(spec, @selector(name)), 80), HASClip(HASSend0(spec, @selector(identifier)), 80), NSStringFromClass([spec class]));
+              id properties = HASSend0(spec, @selector(properties));
+              if ([properties isKindOfClass:[NSDictionary class]]) {
+                  for (id key in [(NSDictionary *)properties allKeys]) {
+                      id value = [(NSDictionary *)properties objectForKey:key];
+                      NSString *shown;
+                      if (value != nil && object_isClass(value)) {
+                          shown = [NSString stringWithFormat:@"class %@", NSStringFromClass((Class)value)];
+                      } else if ([value isKindOfClass:[NSString class]] || [value isKindOfClass:[NSNumber class]]) {
+                          shown = HASClip(value, 70);
+                      } else {
+                          shown = [NSString stringWithFormat:@"<%@>", NSStringFromClass([value class])];
+                      }
+                      HASAppend(report, @"     %@ = %@", HASClip(key, 40), shown);
+                  }
+              }
+          }
+
+          // Ancestors of a label that mentions suggestions: tells what kind of row it is.
+          // Full detail goes to the report, the return value is a short summary.
+          static NSString *HASDescribeHit(UIView *hit, NSMutableString *report) {
+              HASAppend(report, @"-- label: %@", HASViewLine(hit));
+              NSMutableArray<NSString *> *chain = [NSMutableArray array];
+              UIView *view = hit;
+              int hops = 0;
+              UITableViewCell *tableCell = nil;
+              UITableView *table = nil;
+              UICollectionViewCell *collectionCell = nil;
+              UICollectionView *collection = nil;
+              while (view != nil && hops < 16) {
+                  HASAppend(report, @"   up: %@ frame=%@", HASViewLine(view), NSStringFromCGRect(view.frame));
+                  if (chain.count < 9) {
+                      [chain addObject:NSStringFromClass([view class])];
+                  }
+                  if (tableCell == nil && [view isKindOfClass:[UITableViewCell class]]) {
+                      tableCell = (UITableViewCell *)view;
+                  }
+                  if (table == nil && [view isKindOfClass:[UITableView class]]) {
+                      table = (UITableView *)view;
+                  }
+                  if (collectionCell == nil && [view isKindOfClass:[UICollectionViewCell class]]) {
+                      collectionCell = (UICollectionViewCell *)view;
+                  }
+                  if (collection == nil && [view isKindOfClass:[UICollectionView class]]) {
+                      collection = (UICollectionView *)view;
+                  }
+                  view = view.superview;
+                  hops++;
+              }
+              UIResponder *responder = hit;
+              while (responder != nil && ![responder isKindOfClass:[UIViewController class]]) {
+                  responder = [responder nextResponder];
+              }
+              NSString *owner = responder != nil ? NSStringFromClass([responder class]) : @"none";
+              HASAppend(report, @"   owner controller: %@", owner);
+
+              NSString *where = @"not inside a table or collection cell";
+              if (table != nil) {
+                  NSIndexPath *path = tableCell != nil ? [table indexPathForCell:tableCell] : nil;
+                  id spec = HASSpecifierAt(table.dataSource, path);
+                  HASAppend(report, @"   table %@ delegate=%@ dataSource=%@ cell=%@ path=%ld,%ld sections=%ld", NSStringFromClass([table class]), NSStringFromClass([table.delegate class]), NSStringFromClass([table.dataSource class]), tableCell != nil ? NSStringFromClass([tableCell class]) : @"-", (long)path.section, (long)path.row, (long)table.numberOfSections);
+                  HASDescribeSpecifier(spec, report);
+                  where = [NSString stringWithFormat:@"table row %@ (%ld,%ld) in %@, delegate %@, specifier name=%@ id=%@", tableCell != nil ? NSStringFromClass([tableCell class]) : @"-", (long)path.section, (long)path.row, NSStringFromClass([table class]), NSStringFromClass([table.delegate class]), HASClip(HASSend0(spec, @selector(name)), 40), HASClip(HASSend0(spec, @selector(identifier)), 40)];
+              } else if (collection != nil) {
+                  NSIndexPath *path = collectionCell != nil ? [collection indexPathForCell:collectionCell] : nil;
+                  HASAppend(report, @"   collection %@ delegate=%@ dataSource=%@ cell=%@ path=%ld,%ld sections=%ld", NSStringFromClass([collection class]), NSStringFromClass([collection.delegate class]), NSStringFromClass([collection.dataSource class]), collectionCell != nil ? NSStringFromClass([collectionCell class]) : @"-", (long)path.section, (long)path.item, (long)collection.numberOfSections);
+                  where = [NSString stringWithFormat:@"collection item %@ (%ld,%ld) in %@, delegate %@", collectionCell != nil ? NSStringFromClass([collectionCell class]) : @"-", (long)path.section, (long)path.item, NSStringFromClass([collection class]), NSStringFromClass([collection.delegate class])];
+              }
+              return [NSString stringWithFormat:@"%@; owner %@\nchain: %@", where, owner, [chain componentsJoinedByString:@" < "]];
+          }
+
+          static void HASDescribeList(UIView *list, NSMutableString *report) {
+              if ([list isKindOfClass:[UITableView class]]) {
+                  UITableView *table = (UITableView *)list;
+                  NSMutableString *counts = [NSMutableString string];
+                  NSInteger sections = table.numberOfSections;
+                  for (NSInteger s = 0; s < sections && s < 4; s++) {
+                      [counts appendFormat:@"%ld ", (long)[table numberOfRowsInSection:s]];
+                  }
+                  HASAppend(report, @"-- table %@ frame=%@ delegate=%@ dataSource=%@ sections=%ld rows=[%@]", NSStringFromClass([table class]), NSStringFromCGRect(table.frame), NSStringFromClass([table.delegate class]), NSStringFromClass([table.dataSource class]), (long)sections, counts);
+                  int shown = 0;
+                  for (UITableViewCell *cell in table.visibleCells) {
+                      if (shown >= 6) {
+                          break;
+                      }
+                      shown++;
+                      NSMutableArray<NSString *> *texts = [NSMutableArray array];
+                      HASCollectTexts(cell, 0, texts);
+                      NSIndexPath *path = [table indexPathForCell:cell];
+                      HASAppend(report, @"     cell %@ path=%ld,%ld texts=[%@]", NSStringFromClass([cell class]), (long)path.section, (long)path.row, [texts componentsJoinedByString:@" | "]);
+                  }
+              } else if ([list isKindOfClass:[UICollectionView class]]) {
+                  UICollectionView *collection = (UICollectionView *)list;
+                  NSMutableString *counts = [NSMutableString string];
+                  NSInteger sections = collection.numberOfSections;
+                  for (NSInteger s = 0; s < sections && s < 4; s++) {
+                      [counts appendFormat:@"%ld ", (long)[collection numberOfItemsInSection:s]];
+                  }
+                  HASAppend(report, @"-- collection %@ frame=%@ delegate=%@ dataSource=%@ sections=%ld items=[%@]", NSStringFromClass([collection class]), NSStringFromCGRect(collection.frame), NSStringFromClass([collection.delegate class]), NSStringFromClass([collection.dataSource class]), (long)sections, counts);
+                  int shown = 0;
+                  for (UICollectionViewCell *cell in collection.visibleCells) {
+                      if (shown >= 6) {
+                          break;
+                      }
+                      shown++;
+                      NSMutableArray<NSString *> *texts = [NSMutableArray array];
+                      HASCollectTexts(cell, 0, texts);
+                      NSIndexPath *path = [collection indexPathForCell:cell];
+                      HASAppend(report, @"     cell %@ path=%ld,%ld texts=[%@]", NSStringFromClass([cell class]), (long)path.section, (long)path.item, [texts componentsJoinedByString:@" | "]);
+                  }
+              }
+          }
+
+          static void HASDumpSpecifiersTo(NSMutableString *report, id controller, NSUInteger limit) {
+              id specifiers = HASSend0(controller, @selector(specifiers));
+              if (![specifiers isKindOfClass:[NSArray class]]) {
+                  HASAppend(report, @"-- %@ has no specifiers array", NSStringFromClass([controller class]));
+                  return;
+              }
+              HASAppend(report, @"-- specifiers of %@ (%lu in total)", NSStringFromClass([controller class]), (unsigned long)[(NSArray *)specifiers count]);
+              NSUInteger index = 0;
+              for (id spec in (NSArray *)specifiers) {
+                  if (index < limit) {
+                      HASAppend(report, @"   %lu name=%@ id=%@", (unsigned long)index, HASClip(HASSend0(spec, @selector(name)), 50), HASClip(HASSend0(spec, @selector(identifier)), 50));
+                  }
+                  if (HASSpecifierMatches(spec)) {
+                      HASDescribeSpecifier(spec, report);
+                  }
+                  index++;
+              }
+          }
+
+          // Class names that may belong to the suggestions row.
+          static void HASDumpClasses(NSMutableString *summary, NSMutableString *details) {
+              unsigned int count = 0;
+              __unsafe_unretained Class *classes = objc_copyClassList(&count);
+              NSMutableArray<NSString *> *suggest = [NSMutableArray array];
+              NSMutableArray<NSString *> *psui = [NSMutableArray array];
+              for (unsigned int i = 0; i < count; i++) {
+                  NSString *name = NSStringFromClass(classes[i]);
+                  if (name.length == 0) {
+                      continue;
+                  }
+                  NSString *lower = [name lowercaseString];
+                  if (suggest.count < 30 && [lower containsString:@"suggestion"] && ([lower containsString:@"account"] || [lower containsString:@"appleid"] || [lower containsString:@"aaui"] || [lower containsString:@"psui"] || [lower containsString:@"icloud"] || [lower containsString:@"prefs"] || [lower containsString:@"setting"])) {
+                      [suggest addObject:name];
+                  }
+                  if (psui.count < 30 && [name hasPrefix:@"PSUI"] && ([lower containsString:@"apple"] || [lower containsString:@"account"] || [lower containsString:@"icloud"])) {
+                      [psui addObject:name];
+                  }
+              }
+              free(classes);
+              HASAppend(details, @"classes with Suggestion: %@", [suggest componentsJoinedByString:@", "]);
+              HASAppend(details, @"PSUI apple/account classes: %@", [psui componentsJoinedByString:@", "]);
+              NSArray *shortSuggest = suggest.count > 8 ? [suggest subarrayWithRange:NSMakeRange(0, 8)] : (NSArray *)suggest;
+              NSArray *shortPsui = psui.count > 8 ? [psui subarrayWithRange:NSMakeRange(0, 8)] : (NSArray *)psui;
+              HASAppend(summary, @"classes with Suggestion: %@", [shortSuggest componentsJoinedByString:@", "]);
+              HASAppend(summary, @"PSUI apple/account classes: %@", [shortPsui componentsJoinedByString:@", "]);
+          }
+
+          // The short summary comes first, so one screenshot of the top of the report is enough.
+          static NSString *HASBuildReport(BOOL *foundLabel) {
+              NSMutableString *summary = [NSMutableString string];
+              NSMutableString *details = [NSMutableString string];
+              struct utsname systemInfo;
+              uname(&systemInfo);
+          #if __arm64e__
+              NSString *slice = @"arm64e";
+          #else
+              NSString *slice = @"arm64";
+          #endif
+              BOOL jbRoot = [[NSFileManager defaultManager] fileExistsAtPath:@"/var/jb"];
+              HASAppend(summary, @"HideAccountSuggestions report %@", kHASVersion);
+              HASAppend(summary, @"iOS %@, %s, %@, slice %@, /var/jb visible: %@", [[UIDevice currentDevice] systemVersion], systemInfo.machine, [[NSProcessInfo processInfo] processName], slice, jbRoot ? @"yes" : @"no");
+              HASAppend(summary, @"hooks: root class=%@ purge=%@ cell=%@ display=%@ height=%@", gRootFound ? @"yes" : @"no", gPurgeHooked ? @"yes" : @"no", gCellHooked ? @"yes" : @"no", gDisplayHooked ? @"yes" : @"no", gHeightHooked ? @"yes" : @"no");
+
+              NSArray<UIWindow *> *windows = HASWindows();
+              NSMutableArray *controllers = [NSMutableArray array];
+              for (UIWindow *window in windows) {
+                  HASAppend(details, @"window %@ key=%@ root=%@", NSStringFromClass([window class]), [window isKeyWindow] ? @"yes" : @"no", NSStringFromClass([window.rootViewController class]));
+                  HASDumpController(window.rootViewController, 1, details, controllers);
+              }
+
+              NSMutableArray<UIView *> *labels = [NSMutableArray array];
+              NSMutableArray<UIView *> *lists = [NSMutableArray array];
+              NSMutableArray<UIView *> *hosts = [NSMutableArray array];
+              int budget = 6000;
+              for (UIWindow *window in windows) {
+                  HASScan(window, 0, &budget, labels, lists, hosts);
+              }
+              BOOL found = labels.count > 0 && HASTextMatches(((UILabel *)labels.firstObject).text);
+              HASAppend(summary, @"suggestions row text on screen: %@ (%lu labels mention suggestions), SwiftUI-like views: %lu", found ? @"YES" : @"no", (unsigned long)labels.count, (unsigned long)hosts.count);
+              for (UIView *host in hosts) {
+                  HASAppend(details, @"SwiftUI-like view %@ frame=%@", NSStringFromClass([host class]), NSStringFromCGRect(host.frame));
+              }
+              NSUInteger hitIndex = 0;
+              for (UIView *hit in labels) {
+                  NSString *hitSummary = HASDescribeHit(hit, details);
+                  if (hitIndex == 0) {
+                      HASAppend(summary, @"first label: %@", hitSummary);
+                  }
+                  hitIndex++;
+              }
+              for (UIView *list in lists) {
+                  HASDescribeList(list, details);
+              }
+
+              NSUInteger dumped = 0;
+              for (id controller in controllers) {
+                  if (dumped < 2 && HASIsRoot(controller)) {
+                      HASDumpSpecifiersTo(details, controller, 45);
+                      dumped++;
+                  }
+              }
+              if (dumped == 0 && controllers.count > 0) {
+                  HASDumpSpecifiersTo(details, controllers.firstObject, 20);
+              }
+              HASDumpClasses(summary, details);
+              if (foundLabel != NULL) {
+                  *foundLabel = found;
+              }
+              return [NSString stringWithFormat:@"%@---- details ----\n%@", summary, details];
+          }
+
+          static UIViewController *HASTopController(void) {
+              NSArray<UIWindow *> *windows = HASWindows();
+              UIWindow *target = nil;
+              for (UIWindow *window in windows) {
+                  if ([window isKeyWindow]) {
+                      target = window;
+                      break;
+                  }
+              }
+              if (target == nil) {
+                  target = windows.firstObject;
+              }
+              UIViewController *top = target.rootViewController;
+              while (top.presentedViewController != nil) {
+                  top = top.presentedViewController;
+              }
+              return top;
+          }
+
+          // A black full-screen page with the report; a screenshot of it is all that is needed.
+          static BOOL HASPresentReport(NSString *text) {
+              UIViewController *top = HASTopController();
+              if (top == nil) {
+                  return NO;
+              }
+              UIViewController *screen = [[UIViewController alloc] init];
+              screen.modalPresentationStyle = UIModalPresentationFullScreen;
+              screen.view.backgroundColor = [UIColor blackColor];
+
+              UITextView *textView = [[UITextView alloc] init];
+              textView.translatesAutoresizingMaskIntoConstraints = NO;
+              textView.editable = NO;
+              textView.backgroundColor = [UIColor blackColor];
+              textView.textColor = [UIColor whiteColor];
+              textView.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightRegular];
+              textView.text = text;
+
+              __weak UIViewController *weakScreen = screen;
+              UIAction *copyAction = [UIAction actionWithTitle:@"Copy report" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+                  [UIPasteboard generalPasteboard].string = text;
+              }];
+              UIAction *closeAction = [UIAction actionWithTitle:@"Close" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+                  [weakScreen dismissViewControllerAnimated:YES completion:nil];
+              }];
+              UIAction *neverAction = [UIAction actionWithTitle:@"Don't show again" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+                  [[NSUserDefaults standardUserDefaults] setObject:kHASVersion forKey:@"HASReportHidden"];
+                  [weakScreen dismissViewControllerAnimated:YES completion:nil];
+              }];
+              UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[
+                  [UIButton systemButtonWithPrimaryAction:copyAction],
+                  [UIButton systemButtonWithPrimaryAction:closeAction],
+                  [UIButton systemButtonWithPrimaryAction:neverAction]
+              ]];
+              buttons.translatesAutoresizingMaskIntoConstraints = NO;
+              buttons.axis = UILayoutConstraintAxisHorizontal;
+              buttons.distribution = UIStackViewDistributionFillEqually;
+              buttons.spacing = 8.0;
+
+              [screen.view addSubview:textView];
+              [screen.view addSubview:buttons];
+              UILayoutGuide *guide = screen.view.safeAreaLayoutGuide;
+              [NSLayoutConstraint activateConstraints:@[
+                  [textView.topAnchor constraintEqualToAnchor:guide.topAnchor constant:8.0],
+                  [textView.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor constant:8.0],
+                  [textView.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor constant:-8.0],
+                  [buttons.topAnchor constraintEqualToAnchor:textView.bottomAnchor constant:8.0],
+                  [buttons.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor constant:8.0],
+                  [buttons.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor constant:-8.0],
+                  [buttons.bottomAnchor constraintEqualToAnchor:guide.bottomAnchor constant:-8.0],
+                  [buttons.heightAnchor constraintEqualToConstant:44.0]
+              ]];
+              [top presentViewController:screen animated:YES completion:nil];
+              return YES;
+          }
+
+          static void HASDeliverReport(void) {
+              static int attempts = 0;
+              static BOOL shown = NO;
+              gReportScheduled = NO;
+              if (shown) {
+                  return;
+              }
+              NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+              if ([[defaults stringForKey:@"HASReportHidden"] isEqualToString:kHASVersion]) {
+                  return;
+              }
+              if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+                  return;
+              }
+              attempts++;
+              BOOL found = NO;
+              NSString *report = HASBuildReport(&found);
+              if (!found && attempts < 3) {
+                  // The row may not be on screen yet: look again a little later.
+                  gReportScheduled = YES;
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                      @try {
+                          HASDeliverReport();
+                      } @catch (NSException *exception) {
+                          HASLog(@"report error: %@", exception);
+                      }
+                  });
+                  return;
+              }
+              NSString *logPath = HASLogPath();
+              if (logPath != nil) {
+                  NSString *reportPath = [[logPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"HideAccountSuggestions-report.txt"];
+                  [report writeToFile:reportPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              }
+              shown = HASPresentReport(report);
+              HASLog(@"report %@ (label found: %@)", shown ? @"shown on screen" : @"could not be shown", found ? @"yes" : @"no");
+          }
+
+          static void HASScheduleReport(void) {
+              if (gReportScheduled) {
+                  return;
+              }
+              gReportScheduled = YES;
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                  @try {
+                      HASDeliverReport();
+                  } @catch (NSException *exception) {
+                      HASLog(@"report error: %@", exception);
+                  }
+              });
+          }
+
+          #pragma mark - Hooks
+
+          // Every Settings list: clean up the suggestions specifier when a list appears or reloads.
+          %group Purge
+          %hook PSListController
+          - (void)viewDidAppear:(BOOL)animated {
+              %orig;
+              HASControllerAppeared(self);
+          }
+          - (void)reloadSpecifiers {
+              %orig;
+              HASSchedulePurge(self);
+          }
+          %end
+          %end
+
+          // The top-level list: hide the row the moment it is built or shown.
+          %group RootCell
+          %hook PSUIPrefsListController
+          - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+              UITableViewCell *cell = %orig;
+              HASProcessCell(self, tableView, indexPath, cell);
+              return cell;
+          }
+          %end
+          %end
+
+          %group RootDisplay
+          %hook PSUIPrefsListController
+          - (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
+              %orig;
+              HASProcessCell(self, tableView, indexPath, cell);
+          }
+          %end
+          %end
+
+          %group RootHeight
+          %hook PSUIPrefsListController
+          - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+              if (HASShouldCollapse(self, indexPath)) {
+                  return 0.0;
+              }
+              return %orig;
+          }
+          %end
+          %end
+
+          // Any list in Settings: find the row by its text.
+          %group Generic
+          %hook UILabel
+          - (void)didMoveToWindow {
+              %orig;
+              HASCheckLabel(self);
+          }
+          - (void)setText:(NSString *)text {
+              %orig;
+              HASCheckLabel(self);
+          }
+          %end
+          %hook UITableViewCell
+          - (void)prepareForReuse {
+              %orig;
+              HASResetCell(self);
+          }
+          %end
+          %hook UICollectionViewCell
+          - (void)prepareForReuse {
+              %orig;
+              HASResetCell(self);
+          }
+          %end
+          %end
+
+          %ctor {
+              @autoreleasepool {
+                  if (![[[NSProcessInfo processInfo] processName] isEqualToString:@"Preferences"]) {
+                      return;
+                  }
+                  NSString *logPath = HASLogPath();
+                  HASLog(@"loaded in Settings on iOS %@, log file %@", [[UIDevice currentDevice] systemVersion], logPath ?: @"(none writable)");
+                  %init(Purge);
+                  gPurgeHooked = YES;
+                  %init(Generic);
+                  Class root = objc_getClass("PSUIPrefsListController");
+                  gRootFound = (root != Nil);
+                  HASLog(@"root list class: %@", gRootFound ? @"found" : @"MISSING");
+                  if (HASHasMethod(root, @selector(tableView:cellForRowAtIndexPath:))) {
+                      %init(RootCell);
+                      gCellHooked = YES;
+                  }
+                  if (HASHasMethod(root, @selector(tableView:willDisplayCell:forRowAtIndexPath:))) {
+                      %init(RootDisplay);
+                      gDisplayHooked = YES;
+                  }
+                  if (HASHasMethod(root, @selector(tableView:heightForRowAtIndexPath:))) {
+                      %init(RootHeight);
+                      gHeightHooked = YES;
+                  }
+                  [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+                      HASScheduleReport();
+                  }];
+              }
+          }
+          HAS_EOF
+          cat > README.md <<'HAS_EOF'
+          # HideAccountSuggestions
+
+          Hides the "Apple Account Suggestions" row (the one with the red badge, right
+          under your name) at the top of Settings. It only hides the row: iCloud itself
+          is not changed.
+
+          - Runs only inside Settings. Quit and reopen Settings after installing.
+          - Report (0.3.0): a few seconds after Settings opens, a black report page pops
+            up (buttons: Copy report, Close, Don't show again). A screenshot of the top of
+            it tells what the tweak sees. The same text is saved as
+            HideAccountSuggestions-report.txt next to the log.
+          - Log: HideAccountSuggestions.log in /var/mobile (or in Settings' temp or
+            Documents folder if Settings may not write there).
+          HAS_EOF
+
+      - name: Build
+        working-directory: HideAccountSuggestions
+        run: |
+          set -e
+          SCHEME="${{ inputs.scheme || 'rootless' }}"
+          if [ "$SCHEME" = "rootful" ]; then SCHEME=""; fi
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME="$SCHEME"
+          dpkg-deb -I packages/*.deb
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: HideAccountSuggestions-deb
+          path: HideAccountSuggestions/packages/*.deb
