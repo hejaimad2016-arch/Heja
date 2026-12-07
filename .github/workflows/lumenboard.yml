@@ -48,7 +48,7 @@ jobs:
           cat > lbx/control <<'LBX_EOF'
           Package: com.lumenext.resources
           Name: LumenBoard Resources (prototype)
-          Version: 0.4.4
+          Version: 0.4.5
           Architecture: iphoneos-arm64
           Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
           Maintainer: lumenext
@@ -73,7 +73,7 @@ jobs:
           </plist>
           LBX_EOF
           cat > lbx/Tweak.x <<'LBX_EOF'
-          // LumenBoard Resources Extension 0.4.4 (prototype, built on GitHub but not tested by its author)
+          // LumenBoard Resources Extension 0.4.5 (prototype, built on GitHub but not tested by its author)
           //
           // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
           //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
@@ -161,15 +161,20 @@ jobs:
           //
           // 0.4.4: the Settings rows that belong to tweaks (MacStatusBar & Dock: "Status Bar" and "Dock") showed the Settings
           // gear. Inside Settings every image lookup was also tried by name in the theme's Settings folders, and those tweaks ask
-          // for their own "icon", which is also the name of the Settings app's icon in the theme. That search by name now only
-          // runs for Apple's own bundles (com.apple.*) and never for the names a bundle uses for its own icon (icon, appicon,
-          // icon60 ...). A tweak's bundle is themed only when a theme has a folder Bundles/<its bundle id>.
+          // for their own "icon", which is also the name of the Settings app's icon in the theme. That search by name now skips
+          // the names a bundle uses for its own icon (icon, appicon, icon60 ...) and bundles that are not Apple's. A tweak's
+          // bundle is themed only when a theme has a folder Bundles/<its bundle id>.
+          //
+          // 0.4.5: 0.4.4 also stopped the Settings rows themselves from getting the theme's icons (Health Data, Screen Time,
+          // Safari ...), because the rows and the graphic icons ask by name with an empty bundle id and 0.4.4 only let Apple's
+          // bundle ids through. An empty bundle id is allowed again; a bundle that is not Apple's, or has no id, still is not
+          // searched by name.
 
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
 
-          #define LBX_VERSION @"0.4.4"
+          #define LBX_VERSION @"0.4.5"
           #define LBX_ROOT    @"/var/jb"
           #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
           #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
@@ -846,7 +851,8 @@ jobs:
               return NO;
           }
 
-          // Where to look for an image called `name` in bundle `bundleID`.
+          // Where to look for an image called `name` in bundle `bundleID`. An empty bundleID means "the Settings icon called
+          // `name`": that is how the rows and the graphic icons ask.
           static NSString *LBXImagePath(NSString *bundleID, NSString *name, int scale, BOOL pad) {
               NSString *ext = name.pathExtension.lowercaseString;
               NSString *stem = name;
@@ -859,10 +865,11 @@ jobs:
 
               NSString *path = bundleID.length ? LBXLookup(gBundleIndex[bundleID], names) : nil;
               // Inside Settings, also accept a Settings icon from any of the theme's preferences folders by name.
-              // 0.4.4: only for Apple's own bundles, and not for the names a bundle uses for its own icon ("icon"). The
-              // preference bundles of tweaks (MacStatusBar & Dock: "Status Bar" and "Dock") ask for their own "icon", and it
-              // used to come back as the Settings app's gear from the theme.
-              if (!path && gSettings && gPrefsIndex.count && [bundleID hasPrefix:@"com.apple."] && !LBXIsOwnIconName(stem)) {
+              // That is for the rows and graphic icons (empty bundleID) and for Apple's own bundles. It is not for the bundle of
+              // a tweak, and not for the names a bundle uses for its own icon ("icon"): MacStatusBar & Dock asks for its own
+              // "icon" for its "Status Bar" and "Dock" rows, and it used to come back as the Settings app's gear from the theme.
+              BOOL byName = !bundleID.length || [bundleID hasPrefix:@"com.apple."];
+              if (!path && gSettings && gPrefsIndex.count && byName && !LBXIsOwnIconName(stem)) {
                   path = LBXLookup(gPrefsIndex, names);
               }
               // UIImages/ only applies to Apple's own bundles, so app images with common names are left alone.
@@ -873,7 +880,8 @@ jobs:
           static UIImage *LBXThemedImage(NSBundle *bundle, NSString *name, UITraitCollection *traits) {
               if ((!gActive && !gTrace && !gWatch) || !name.length || tBusy) return nil;
               NSBundle *source = bundle ?: [NSBundle mainBundle];
-              NSString *bundleID = source.bundleIdentifier.lowercaseString ?: @"";
+              NSString *bundleID = source.bundleIdentifier.lowercaseString;
+              if (!bundleID.length) bundleID = @"(none)";   // not Apple's; "" would mean "by name" in LBXImagePath
               BOOL relevant = gBundleIndex[bundleID] != nil || gSettings ||
                               (gUIIndex.count && [bundleID hasPrefix:@"com.apple."]);
               if (!relevant && !gTrace && !gWatch) return nil;
@@ -3232,7 +3240,7 @@ jobs:
           }
           LBX_EOF
           cat > lbx/README.md <<'LBX_EOF'
-          # LumenBoard Resources (prototype 0.4.4)
+          # LumenBoard Resources (prototype 0.4.5)
 
           Adds the two non-icon theme folders that LumenBoard does not read:
 
@@ -3285,10 +3293,10 @@ jobs:
           so far: `survey-reminders.txt` (read-only) shows what LumenBoard has on record for it, whether an enabled theme has an
           icon for it and how its icon view is built; keep the page with Reminders on screen for the first few minutes after
           a respring.
-          0.4.4: the "Status Bar" and "Dock" rows of MacStatusBar & Dock (and the Settings row of any other tweak) keep their own
-          icon. The search by name in the theme's Settings folders is now only used for Apple's own bundles (`com.apple.*`) and never
-          for a bundle's own `icon`, which in the theme is the Settings app's gear. A tweak's bundle is themed only when a theme has
-          a folder `Bundles/<its bundle id>`.
+          0.4.4 / 0.4.5: the "Status Bar" and "Dock" rows of MacStatusBar & Dock (and the Settings row of any other tweak) keep
+          their own icon. The search by name in the theme's Settings folders no longer gives a bundle's own `icon` (in the theme
+          that is the Settings app's gear) to other bundles, and is not used for bundles that are not Apple's. The Settings rows
+          and graphic icons are themed as before (0.4.4 broke that; 0.4.5 fixes it).
           Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
           called "Battery") can get that icon too.
 
