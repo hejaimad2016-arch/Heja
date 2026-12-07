@@ -48,7 +48,7 @@ jobs:
           cat > lbx/control <<'LBX_EOF'
           Package: com.lumenext.resources
           Name: LumenBoard Resources (prototype)
-          Version: 0.4.5
+          Version: 0.4.6
           Architecture: iphoneos-arm64
           Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
           Maintainer: lumenext
@@ -73,7 +73,7 @@ jobs:
           </plist>
           LBX_EOF
           cat > lbx/Tweak.x <<'LBX_EOF'
-          // LumenBoard Resources Extension 0.4.5 (prototype, built on GitHub but not tested by its author)
+          // LumenBoard Resources Extension 0.4.6 (prototype, built on GitHub but not tested by its author)
           //
           // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
           //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
@@ -169,12 +169,18 @@ jobs:
           // Safari ...), because the rows and the graphic icons ask by name with an empty bundle id and 0.4.4 only let Apple's
           // bundle ids through. An empty bundle id is allowed again; a bundle that is not Apple's, or has no id, still is not
           // searched by name.
+          //
+          // 0.4.6: the icons of the main Settings list (the one on the left, a SwiftUI list) were never themed on an iPad
+          // without a VPN row, because the rows are named by their position and the position rule wanted exactly 5 rows in the
+          // network section. It now takes 4 or 5, 10 or 11 rows in the General section, and also names the Notifications,
+          // Sounds, Focus, Screen Time rows and the Touch ID & Passcode, Privacy & Security rows. The timer that keeps the
+          // list themed no longer stops after 15 minutes.
 
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
 
-          #define LBX_VERSION @"0.4.5"
+          #define LBX_VERSION @"0.4.6"
           #define LBX_ROOT    @"/var/jb"
           #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
           #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
@@ -1562,15 +1568,34 @@ jobs:
               NSIndexPath *path = collection ? [collection indexPathForCell:(UICollectionViewCell *)cell] : nil;
               if (!path) return nil;
               NSInteger sections = collection.numberOfSections;
-              for (NSInteger section = 0; section + 1 < sections; section++) {
-                  if ([collection numberOfItemsInSection:section] != 5 ||
-                      [collection numberOfItemsInSection:section + 1] < 11) {
-                      continue;
+              // 0.4.6: the section with General ... Wallpaper (11 rows, 10 without Apple Pencil) is the anchor. Airplane Mode ...
+              // is right before it (4 rows, 5 with VPN) and Notifications ... Screen Time (4 rows) right after it, then
+              // Touch ID & Passcode, Privacy & Security (2 rows). 0.4.5 and older wanted exactly 5 rows before the anchor, so on
+              // an iPad without a VPN row (4 rows) nothing in the list was named and none of its icons was themed.
+              for (NSInteger section = 1; section + 1 < sections; section++) {
+                  NSInteger count = [collection numberOfItemsInSection:section];
+                  NSInteger before = [collection numberOfItemsInSection:section - 1];
+                  NSInteger after = [collection numberOfItemsInSection:section + 1];
+                  if ((count != 10 && count != 11) || (before != 4 && before != 5) || after != 4) continue;
+                  NSInteger item = path.item;
+                  if (path.section == section - 1) {
+                      NSArray *network = LBXSidebarNetworkRows();
+                      return item < (NSInteger)network.count ? network[item] : nil;
                   }
-                  NSArray *network = LBXSidebarNetworkRows();
-                  NSArray *general = LBXSidebarGeneralRows();
-                  if (path.section == section && path.item < (NSInteger)network.count) return network[path.item];
-                  if (path.section == section + 1 && path.item < (NSInteger)general.count) return general[path.item];
+                  if (path.section == section) {
+                      NSMutableArray *general = [LBXSidebarGeneralRows() mutableCopy];
+                      if (count == 10) [general removeObject:@"Apple Pencil"];
+                      return item < (NSInteger)general.count ? general[item] : nil;
+                  }
+                  if (path.section == section + 1) {
+                      NSArray *alerts = @[@"Notifications", @"Sounds", @"Focus", @"Screen Time"];
+                      return item < (NSInteger)alerts.count ? alerts[item] : nil;
+                  }
+                  if (path.section == section + 2 && section + 2 < sections &&
+                      [collection numberOfItemsInSection:section + 2] == 2) {
+                      NSArray *security = @[@"Touch ID & Passcode", @"Privacy & Security"];
+                      return item < (NSInteger)security.count ? security[item] : nil;
+                  }
                   return nil;
               }
               return nil;
@@ -2998,6 +3023,7 @@ jobs:
                                         NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
               dispatch_source_set_event_handler(gSweepTimer, ^{
                   gSweepCount++;
+                  if (gSweepCount > 1800 && gSweepCount % 4 != 0) return;   // 0.4.6: after 15 minutes every 2 seconds, never stops
                   LBXSweepAll();
                   CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
                   BOOL early = (gSweepCount == 6 || gSweepCount == 16);
@@ -3008,7 +3034,6 @@ jobs:
                           LBXPersistReport();
                       });
                   }
-                  if (gSweepCount >= 1800) dispatch_source_cancel(gSweepTimer);
               });
               dispatch_resume(gSweepTimer);
           }
@@ -3240,7 +3265,7 @@ jobs:
           }
           LBX_EOF
           cat > lbx/README.md <<'LBX_EOF'
-          # LumenBoard Resources (prototype 0.4.5)
+          # LumenBoard Resources (prototype 0.4.6)
 
           Adds the two non-icon theme folders that LumenBoard does not read:
 
@@ -3297,6 +3322,10 @@ jobs:
           their own icon. The search by name in the theme's Settings folders no longer gives a bundle's own `icon` (in the theme
           that is the Settings app's gear) to other bundles, and is not used for bundles that are not Apple's. The Settings rows
           and graphic icons are themed as before (0.4.4 broke that; 0.4.5 fixes it).
+          0.4.6: the main Settings list on the left (a SwiftUI list) is named by row position for an iPad with 4 or 5 rows in its
+          first section (Airplane Mode ... Battery, VPN), so its icons are themed too; the rows after General (Notifications,
+          Sounds, Focus, Screen Time, Touch ID & Passcode, Privacy & Security) are named as well. The `report-Preferences.txt`
+          section "SWIFTUI CELLS" shows the name each row got ("named by position").
           Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
           called "Battery") can get that icon too.
 
