@@ -48,7 +48,7 @@ jobs:
           cat > lbx/control <<'LBX_EOF'
           Package: com.lumenext.resources
           Name: LumenBoard Resources (prototype)
-          Version: 0.4.6
+          Version: 0.4.8
           Architecture: iphoneos-arm64
           Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
           Maintainer: lumenext
@@ -73,7 +73,7 @@ jobs:
           </plist>
           LBX_EOF
           cat > lbx/Tweak.x <<'LBX_EOF'
-          // LumenBoard Resources Extension 0.4.6 (prototype, built on GitHub but not tested by its author)
+          // LumenBoard Resources Extension 0.4.8 (prototype, built on GitHub but not tested by its author)
           //
           // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
           //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
@@ -175,12 +175,19 @@ jobs:
           // network section. It now takes 4 or 5, 10 or 11 rows in the General section, and also names the Notifications,
           // Sounds, Focus, Screen Time rows and the Touch ID & Passcode, Privacy & Security rows. The timer that keeps the
           // list themed no longer stops after 15 minutes.
+          //
+          // 0.4.7: survey-reminders.txt used to be written five times in the first four minutes after a respring, so it missed
+          // the Reminders icon unless its page happened to be showing then. It is now written every 8 seconds for 40 minutes,
+          // until the icon has been seen.
+          //
+          // 0.4.8: the rows of the Settings list below Privacy & Security are named too: Game Center, iCloud, Wallet (App Store
+          // first when the list has it), Apps and Developer, so the theme's icons for them are used.
 
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
 
-          #define LBX_VERSION @"0.4.6"
+          #define LBX_VERSION @"0.4.8"
           #define LBX_ROOT    @"/var/jb"
           #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
           #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
@@ -1596,6 +1603,22 @@ jobs:
                       NSArray *security = @[@"Touch ID & Passcode", @"Privacy & Security"];
                       return item < (NSInteger)security.count ? security[item] : nil;
                   }
+                  // 0.4.8: below them: Game Center, iCloud, Wallet (App Store first when the list has it), then Apps, then Developer.
+                  if (path.section == section + 3 && section + 3 < sections) {
+                      NSInteger cloudCount = [collection numberOfItemsInSection:section + 3];
+                      NSArray *cloud = nil;
+                      if (cloudCount == 3) cloud = @[@"Game Center", @"iCloud", @"Wallet"];
+                      if (cloudCount == 4) cloud = @[@"App Store", @"Game Center", @"iCloud", @"Wallet"];
+                      return (cloud && item < (NSInteger)cloud.count) ? cloud[item] : nil;
+                  }
+                  if (path.section == section + 4 && section + 4 < sections &&
+                      [collection numberOfItemsInSection:section + 4] == 1) {
+                      return @"Apps";
+                  }
+                  if (path.section == section + 5 && section + 5 == sections - 1 &&
+                      [collection numberOfItemsInSection:section + 5] == 1) {
+                      return @"Developer";
+                  }
                   return nil;
               }
               return nil;
@@ -2941,21 +2964,29 @@ jobs:
                   for (NSString *bundleID in @[@"com.apple.reminders", @"com.apple.mobilenotes"]) {
                       NSString *snapshot = gRemindersSnapshots[bundleID];
                       [out appendFormat:@"\n== %@ ==\n", bundleID];
-                      [out appendString:snapshot ?: @"not found among the icon views yet (it may be on another page, in a folder or hidden; keep its page on screen for the first few minutes after a respring)\n"];
+                      [out appendString:snapshot ?: @"not found among the icon views yet. This looks every 8 seconds for 40 minutes after a respring: swipe to the page that has the icon (open its folder if it is in one) and wait a few seconds.\n"];
                   }
                   [out writeToFile:LBX_DIR @"/survey-reminders.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
               } @catch (NSException *exception) {
               }
           }
 
-          // Looks a few times after a respring, so an icon on a page that was not showing at first is still caught.
+          // 0.4.7: looks every 8 seconds for 40 minutes after a respring, until the Reminders icon has been seen, so its page (or
+          // its folder) can be opened at any time. It used to look five times in the first four minutes and missed the icon
+          // whenever its page was not showing at those moments.
+          static void LBXRemindersTick(int count) {
+              LBXWriteRemindersSurvey();
+              if (gRemindersSnapshots[@"com.apple.reminders"] || count >= 300) return;
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  LBXRemindersTick(count + 1);
+              });
+          }
+
           static void LBXScheduleRemindersSurvey(void) {
               gRemindersSnapshots = [NSMutableDictionary dictionary];
-              for (NSNumber *seconds in @[@25, @50, @90, @150, @240]) {
-                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds.intValue * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                      LBXWriteRemindersSurvey();
-                  });
-              }
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  LBXRemindersTick(0);
+              });
           }
 
           #pragma mark - Report (this is what to send back if icons don't change)
@@ -3265,7 +3296,7 @@ jobs:
           }
           LBX_EOF
           cat > lbx/README.md <<'LBX_EOF'
-          # LumenBoard Resources (prototype 0.4.6)
+          # LumenBoard Resources (prototype 0.4.8)
 
           Adds the two non-icon theme folders that LumenBoard does not read:
 
@@ -3326,6 +3357,10 @@ jobs:
           first section (Airplane Mode ... Battery, VPN), so its icons are themed too; the rows after General (Notifications,
           Sounds, Focus, Screen Time, Touch ID & Passcode, Privacy & Security) are named as well. The `report-Preferences.txt`
           section "SWIFTUI CELLS" shows the name each row got ("named by position").
+          0.4.7: `survey-reminders.txt` is written every 8 seconds for 40 minutes after a respring, until the Reminders icon has been
+          seen, so its page (or its folder) can be opened at any time.
+          0.4.8: the Settings list rows below Privacy & Security (Game Center, iCloud, Wallet, Apps, Developer) are named by position
+          too, so the theme's icons for them are used when it has them.
           Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
           called "Battery") can get that icon too.
 
