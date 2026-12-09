@@ -43,6 +43,10 @@ jobs:
           #include <unistd.h>
           #include <fcntl.h>
           #include <signal.h>
+          #include <stdarg.h>
+          #include <errno.h>
+          #include <dirent.h>
+          #include <limits.h>
           #include <time.h>
           #include <ftw.h>
           #include <glob.h>
@@ -52,9 +56,12 @@ jobs:
           #include <sys/socket.h>
           #include <sys/select.h>
           #include <sys/statvfs.h>
+          #include <sys/utsname.h>
           #include <netinet/in.h>
           #ifdef __APPLE__
           #include <CoreFoundation/CoreFoundation.h>
+          #include <sys/sysctl.h>
+          #include <sys/mount.h>
           #endif
 
           #ifndef P_ROOT
@@ -73,7 +80,9 @@ jobs:
           #define ALOG_PATH P_ROOT "/var/jb/var/log/deepsweep-auto.log"
           #define R(p) P_ROOT p
           #define D "/var/mobile/Containers/Data/"
-          #define OUT(...) fprintf(g_out, __VA_ARGS__)
+          #define VER "1.1"
+          #define DIAG_PATH    P_ROOT "/var/jb/var/log/deepsweep-diag.txt"
+          #define LASTRUN_PATH P_ROOT "/var/jb/var/log/deepsweep-last.txt"
 
           typedef struct {
               const char *name;   /* label shown in the report                    */
@@ -101,7 +110,7 @@ jobs:
               R("/var/mobile/Library/SplashBoard/Snapshots") "|" R(D "Application/*/Library/SplashBoard/Snapshots"), 0, 0},
            {"Known system caches", 2,
               R("/var/mobile/Library/Caches/com.apple.mobileslideshow") "|" R("/var/mobile/Library/Caches/MappedImageCache") "|"
-              R("/var/mobile/Library/Caches/Snapshots") "|" R("/var/jb/var/mobile/Library/Caches"), 0, 0},
+              R("/var/mobile/Library/Caches/Snapshots"), 0, 0},
            /* ---- MAX: aggressive, reboot afterwards ---- */
            {"All system caches (>1d)", 3, R("/var/mobile/Library/Caches"), 24, 0},
            {"Saved app state", 3, R(D "Application/*/Library/Saved Application State"), 0, 0},
@@ -126,6 +135,24 @@ jobs:
           #define SEEN_N (1u << 20)
           static unsigned long long *g_seen;
           static char g_tok[33];
+          static FILE *g_tee;
+          static unsigned long g_rerr, g_terr, g_dprob;   /* errors in this row / this run / diagnostic problems */
+          static char g_e1[400];                          /* first error of the run */
+
+          static void OUT(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+          static void OUT(const char *fmt, ...) {         /* write to the client/terminal and to the saved log */
+              va_list a, b;
+              va_start(a, fmt); va_copy(b, a);
+              vfprintf(g_out, fmt, a);
+              if (g_tee) vfprintf(g_tee, fmt, b);
+              va_end(a); va_end(b);
+          }
+          static void FL(void) { fflush(g_out); if (g_tee) fflush(g_tee); }
+          static void tee_close(void) { if (g_tee) fclose(g_tee); g_tee = NULL; }
+          static void note_err(const char *what, const char *path, int e) {
+              g_rerr++; g_terr++;
+              if (!g_e1[0]) snprintf(g_e1, sizeof g_e1, "%.40s %.250s: %.80s (%d)", what, path, strerror(e), e);
+          }
 
           static char *sz(unsigned long long b) {
               static char buf[4][32]; static int i;
@@ -247,14 +274,15 @@ jobs:
 
           static int visit(const char *p, const struct stat *sb, int type, struct FTW *f) {
               const char *base = p + f->base;
+              if (type == FTW_DNR || type == FTW_NS) { note_err(type == FTW_DNR ? "cannot read folder" : "cannot stat", p, errno); return 0; }
               if (type != FTW_F && type != FTW_SL && type != FTW_SLN) return 0;
               if (type == FTW_F && !S_ISREG(sb->st_mode)) return 0;            /* no sockets, fifos, devices */
               if (webish(p)) return 0;
-              if (!strcmp(base, "lock") || !strncmp(base, ".com.apple.mobile_container_manager", 35)) return 0;
+              if (!strcmp(base, "lock") || !strncmp(base, "deepsweep", 9) || !strncmp(base, ".com.apple.mobile_container_manager", 35)) return 0;
               if (g_row->names && fnmatch(g_row->names, base, 0)) return 0;
               if (g_cut && (sb->st_mtime >= g_cut || stateful(base))) return 0;
               if (g_dry && seen(sb->st_dev, sb->st_ino)) return 0;
-              if (!g_dry && unlink(p) != 0) return 0;
+              if (!g_dry && unlink(p) != 0) { note_err("cannot delete", p, errno); return 0; }
               g_n++;
               if (type == FTW_F) g_b += (unsigned long long)sb->st_blocks * 512ULL;
               return 0;
@@ -272,24 +300,25 @@ jobs:
 
           static void do_root(const char *root, unsigned long long *B, unsigned long long *N) {
               struct stat st; char cr[1024], mp[1100], bid[128] = "";
-              if (lstat(root, &st) || !S_ISDIR(st.st_mode)) return;             /* real directories only */
+              if (lstat(root, &st)) { if (errno != ENOENT) note_err("cannot stat", root, errno); return; }
+              if (!S_ISDIR(st.st_mode)) return;                                 /* real directories only */
               if (cont_root(root, cr, sizeof cr)) {
                   size_t n = 0; char *m;
                   snprintf(mp, sizeof mp, "%s/.com.apple.mobile_container_manager.metadata.plist", cr);
-                  if (!(m = slurp(mp, &n))) return;                             /* cannot identify the app: leave it alone */
+                  if (!(m = slurp(mp, &n))) { note_err("cannot read app id", mp, errno); return; }   /* cannot identify the app: leave it alone */
                   bid_of(m, n, bid, sizeof bid);
                   if (meta_excluded(m, n)) { prot_add(bid[0] ? bid : "?"); free(m); return; }
                   free(m);
               }
               g_b = g_n = 0;
-              nftw(root, visit, 16, FTW_PHYS | FTW_MOUNT);
+              if (nftw(root, visit, 16, FTW_PHYS | FTW_MOUNT) == -1) note_err("cannot walk", root, errno);
               *B += g_b; *N += g_n;
               if (bid[0] && g_b) app_add(bid, g_b);
           }
 
           static void do_row(const Row *r, unsigned long long *B, unsigned long long *N) {
               const char *s = r->globs; char pat[1024];
-              g_row = r;
+              g_row = r; g_rerr = 0;
               g_cut = r->age_h ? time(NULL) - (time_t)r->age_h * 3600 : 0;
               while (*s) {
                   size_t n = strcspn(s, "|"); glob_t g;
@@ -305,21 +334,40 @@ jobs:
               }
           }
 
+          static void preflight(void) {   /* loud warning instead of a silent "0 files" when the daemon cannot see a folder */
+              static const char *c[] = {R("/var/mobile/Containers/Data/Application"), R("/var/mobile/Library/Caches"), R("/var/mobile/Library/Logs")};
+              if (geteuid() != 0) OUT("WARNING: not running as root, results will be incomplete\n");
+              for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+                  DIR *d = opendir(c[i]);
+                  if (!d) {
+                      int e = errno;
+                      OUT("WARNING: cannot list %s: %s (%d)\n", c[i], strerror(e), e);
+                      g_terr++;
+                      if (!g_e1[0]) snprintf(g_e1, sizeof g_e1, "cannot list %.250s: %.80s (%d)", c[i], strerror(e), e);
+                  } else closedir(d);
+              }
+          }
+
           static void run_clean(int lv, int dry) {
               unsigned long long f0, f1, t0, tl[4] = {0, 0, 0, 0}, nf = 0;
               fsinfo(&f0, &t0);
               load_ex();
-              g_dry = dry; g_napps = 0; g_nprot = 0;
+              g_dry = dry; g_napps = 0; g_nprot = 0; g_terr = 0; g_e1[0] = 0;
               g_seen = dry ? calloc(SEEN_N, sizeof *g_seen) : NULL;
-              if (dry) OUT("DeepSweep %s - scan only, nothing is deleted\n\n", "1.0");
-              else OUT("DeepSweep %s - %s clean\n\n", "1.0", LV[lv]);
+              if (dry) OUT("DeepSweep %s - scan only, nothing is deleted\n\n", VER);
+              else OUT("DeepSweep %s - %s clean\n\n", VER, LV[lv]);
+              preflight();
               for (int i = 0; i < NROWS; i++) {
                   unsigned long long b = 0, n = 0;
                   if (rows[i].lv > lv) continue;
                   do_row(&rows[i], &b, &n);
                   tl[rows[i].lv] += b; nf += n;
-                  if (n) OUT("[%-4s] %-32s %9s %7llu files\n", LV[rows[i].lv], rows[i].name, sz(b), n);
-                  fflush(g_out);
+                  if (n || g_rerr) {
+                      OUT("[%-4s] %-32s %9s %7llu files", LV[rows[i].lv], rows[i].name, sz(b), n);
+                      if (g_rerr) OUT("  (%lu errors)", g_rerr);
+                      OUT("\n");
+                  }
+                  FL();
               }
               for (int k = 0; k < 8; k++) {
                   int bi = -1; unsigned long long bb = 0;
@@ -330,15 +378,144 @@ jobs:
                   g_apps[bi].b = 0;
               }
               if (g_nprot) { OUT("\nProtected (skipped):"); for (int i = 0; i < g_nprot; i++) OUT(" %s", g_prot[i]); OUT("\n"); }
+              if (g_terr) OUT("\n%lu access errors. First: %s\nTap Diagnostics and send me the log.\n", g_terr, g_e1);
               if (dry) {
                   OUT("\nWould free: SAFE %s | DEEP +%s | MAX +%s\n", sz(tl[1]), sz(tl[2]), sz(tl[3]));
               } else {
                   fsinfo(&f1, &t0);
                   OUT("\nFreed %s in %llu files. Free space: %s -> %s\n", sz(tl[1] + tl[2] + tl[3]), nf, sz(f0), sz(f1));
-                  if (lv > 1) OUT("Reboot or respring now so apps rebuild their caches cleanly.\n");
+                  if (lv > 1 && nf) OUT("Reboot or respring now so apps rebuild their caches cleanly.\n");
               }
               free(g_seen); g_seen = NULL;
-              fflush(g_out);
+              FL();
+          }
+
+          /* ---------------- diagnostics: what can this process really see and write? ---------------- */
+          static int try_list(const char *p, long *cnt) {
+              DIR *d = opendir(p); struct dirent *e; long c = 0;
+              if (!d) return errno;
+              while ((e = readdir(d))) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) c++;
+              closedir(d); *cnt = c;
+              return 0;
+          }
+
+          static int try_write(const char *dir) {   /* create and remove an empty probe file */
+              char f[1200]; int fd;
+              snprintf(f, sizeof f, "%s/.deepsweep-probe-%d", dir, (int)getpid());
+              if ((fd = open(f, O_WRONLY | O_CREAT | O_EXCL, 0600)) < 0) return errno;
+              close(fd);
+              return unlink(f) ? errno : 0;
+          }
+
+          static void diag_list(const char *p) {
+              long c = 0; int e = try_list(p, &c);
+              if (e) { g_dprob++; OUT("  %-60s FAIL: %s (%d)\n", p, strerror(e), e); }
+              else OUT("  %-60s ok, %ld entries\n", p, c);
+          }
+
+          static void diag_pat(const char *pat) {
+              glob_t g; int rc; unsigned long match = 0, lst = 0, meta = 0, prot = 0, wtry = 0, wok = 0, notdir = 0, errs = 0; char fe[400] = "";
+              OUT("  %s\n", pat);
+              rc = glob(pat, GLOB_NOSORT, NULL, &g);
+              if (rc == GLOB_NOMATCH) { OUT("    no match (folder missing, empty or not visible)\n"); return; }
+              if (rc != 0) { g_dprob++; OUT("    PROBLEM: glob failed (%d)\n", rc); return; }
+              for (size_t k = 0; k < g.gl_pathc; k++) {
+                  const char *p = g.gl_pathv[k]; struct stat st; long cnt; int e, isprot = 0; char cr[1024], mp[1100];
+                  match++;
+                  if (lstat(p, &st)) { errs++; if (!fe[0]) snprintf(fe, sizeof fe, "stat %.250s: %.80s (%d)", p, strerror(errno), errno); continue; }
+                  if (!S_ISDIR(st.st_mode)) { notdir++; continue; }
+                  if ((e = try_list(p, &cnt))) { errs++; if (!fe[0]) snprintf(fe, sizeof fe, "list %.250s: %.80s (%d)", p, strerror(e), e); continue; }
+                  lst++;
+                  if (cont_root(p, cr, sizeof cr)) {
+                      size_t n = 0; char *m;
+                      snprintf(mp, sizeof mp, "%s/.com.apple.mobile_container_manager.metadata.plist", cr);
+                      if ((m = slurp(mp, &n))) { meta++; if (meta_excluded(m, n)) { prot++; isprot = 1; } free(m); }
+                      else { errs++; if (!fe[0]) snprintf(fe, sizeof fe, "app id %.250s: %.80s (%d)", mp, strerror(errno), errno); }
+                  }
+                  if (!isprot && wtry < 3 && !webish(p) && !strstr(p, "/var/db/diagnostics")) {
+                      wtry++;
+                      if ((e = try_write(p)) == 0) wok++;
+                      else { errs++; if (!fe[0]) snprintf(fe, sizeof fe, "write %.250s: %.80s (%d)", p, strerror(e), e); }
+                  }
+              }
+              OUT("    matches=%lu listable=%lu", match, lst);
+              if (meta || prot) OUT(" app-id-readable=%lu protected=%lu", meta, prot);
+              if (wtry) OUT(" write-probe=%lu/%lu", wok, wtry);
+              if (notdir) OUT(" not-a-folder=%lu", notdir);
+              OUT("\n");
+              if (errs) { g_dprob += errs; OUT("    PROBLEMS=%lu first: %s\n", errs, fe); }
+              globfree(&g);
+          }
+
+          static void sysinfo(void) {
+              struct utsname u;
+              if (!uname(&u)) OUT("kernel: %s %s %s\n", u.sysname, u.release, u.machine);
+          #ifdef __APPLE__
+              {
+                  static const char *k[] = {"hw.machine", "hw.model", "kern.osproductversion", "kern.osversion"};
+                  char b[256]; size_t n; int cnt;
+                  for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+                      n = sizeof b;
+                      if (sysctlbyname(k[i], b, &n, NULL, 0) == 0) OUT("%s: %s\n", k[i], b);
+                      else OUT("%s: unavailable (%s)\n", k[i], strerror(errno));
+                  }
+                  cnt = getfsstat(NULL, 0, MNT_NOWAIT);
+                  if (cnt > 0) {
+                      struct statfs *fs = calloc((size_t)cnt, sizeof *fs);
+                      if (fs && (cnt = getfsstat(fs, (int)((size_t)cnt * sizeof *fs), MNT_NOWAIT)) > 0)
+                          for (int i = 0; i < cnt; i++)
+                              OUT("mount: %-34s %-6s %s %s\n", fs[i].f_mntonname, fs[i].f_fstypename,
+                                  (fs[i].f_flags & MNT_RDONLY) ? "read-only" : "read-write", fs[i].f_mntfromname);
+                      free(fs);
+                  }
+              }
+          #endif
+          }
+
+          static void run_diag(void) {
+              static const char *extra[] = {
+                  R("/var/mobile/Containers/Data/Application"), R("/var/mobile/Containers/Data/PluginKitPlugin"),
+                  R("/var/mobile/Containers/Shared/AppGroup"), R("/var/containers/Bundle/Application"),
+                  R("/var/mobile/Library"), R("/var/mobile/Media"), R("/var/db/diagnostics"),
+                  R("/var/log"), R("/var/tmp"), R("/var/jb"), R("/var/jb/var/log"), R("/var/jb/usr/bin")};
+              char b[1024], rp[PATH_MAX]; time_t t = time(NULL); struct tm tm; unsigned long long fr, tot;
+              load_ex(); g_dprob = 0; g_dry = 1;
+              OUT("=== DeepSweep %s diagnostics ===\n", VER);
+              gmtime_r(&t, &tm); strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S UTC", &tm);
+              OUT("time: %s\n", b);
+              OUT("process: pid=%d ppid=%d uid=%d euid=%d gid=%d egid=%d\n", (int)getpid(), (int)getppid(), (int)getuid(), (int)geteuid(), (int)getgid(), (int)getegid());
+              if (geteuid() != 0) { g_dprob++; OUT("PROBLEM: not running as root\n"); }
+              sysinfo();
+              if (realpath(R("/var/jb"), rp)) OUT("/var/jb resolves to: %s\n", rp);
+              else OUT("/var/jb: %s (%d)\n", strerror(errno), errno);
+              fsinfo(&fr, &tot);
+              OUT("data volume (/var): %s free of %s\n", sz(fr), sz(tot));
+              OUT("protected apps: %d (built-in + exclude.txt) | auto-clean: %s\n", g_nex, access(AUTO_PATH, F_OK) ? "off" : "on");
+              OUT("\n--- folder access per cleaning target (list, app id, write probe) ---\n");
+              for (int i = 0; i < NROWS; i++) {
+                  const char *s = rows[i].globs; char pat[1024];
+                  OUT("[%-4s] %s\n", LV[rows[i].lv], rows[i].name);
+                  while (*s) {
+                      size_t n = strcspn(s, "|");
+                      if (n && n < sizeof pat) { memcpy(pat, s, n); pat[n] = 0; diag_pat(pat); }
+                      s += n;
+                      if (*s == '|') s++;
+                  }
+                  FL();
+              }
+              OUT("\n--- other places (list only) ---\n");
+              for (size_t i = 0; i < sizeof extra / sizeof *extra; i++) diag_list(extra[i]);
+              OUT("\nRESULT: %s\n", g_dprob ? "PROBLEMS FOUND - send me this whole log" : "all probes passed");
+              if (g_dprob) OUT("problem count: %lu\n", g_dprob);
+              OUT("saved copy: /var/jb/var/log/deepsweep-diag.txt\n");
+              FL();
+          }
+
+          static void brief(void) {   /* one-glance startup check, lands in /var/jb/var/log/deepsweep.log */
+              static const char *c[] = {R("/var/mobile/Containers/Data/Application"), R("/var/mobile/Library/Caches"), R("/var/mobile/Library/Logs"), R("/var/jb/var/log")};
+              OUT("startup check: pid=%d ppid=%d uid=%d euid=%d\n", (int)getpid(), (int)getppid(), (int)getuid(), (int)geteuid());
+              for (size_t i = 0; i < sizeof c / sizeof *c; i++) diag_list(c[i]);
+              FL();
           }
 
           static void auto_tick(void) {   /* daily SAFE clean when the 'auto' flag file exists */
@@ -410,11 +587,13 @@ jobs:
                   head(o, 200, "application/json");
                   fprintf(o, "{\"free\":%llu,\"total\":%llu,\"auto\":%d}", fr, tot, access(AUTO_PATH, F_OK) == 0);
               } else if (!strcmp(cmd, "scan")) {
-                  head(o, 200, "text/plain"); g_out = o; run_clean(3, 1);
+                  head(o, 200, "text/plain"); g_out = o; g_tee = fopen(LASTRUN_PATH, "w"); run_clean(3, 1); tee_close();
+              } else if (!strcmp(cmd, "diag")) {
+                  head(o, 200, "text/plain"); g_out = o; g_tee = fopen(DIAG_PATH, "w"); run_diag(); tee_close();
               } else if (!strcmp(cmd, "clean")) {
                   int l = qget(q, "l", v, sizeof v) ? atoi(v) : 0;
                   if (l < 1 || l > 3) { head(o, 400, "text/plain"); fputs("bad level\n", o); }
-                  else { head(o, 200, "text/plain"); g_out = o; run_clean(l, 0); }
+                  else { head(o, 200, "text/plain"); g_out = o; g_tee = fopen(LASTRUN_PATH, "w"); run_clean(l, 0); tee_close(); }
               } else if (!strcmp(cmd, "auto")) {
                   head(o, 200, "text/plain");
                   if (qget(q, "on", v, sizeof v) && v[0] == '1') {
@@ -467,7 +646,8 @@ jobs:
               a.sin_family = AF_INET; a.sin_port = htons(PORT); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
               if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 8)) { perror("bind"); return 1; }
               g_out = stderr;
-              fprintf(stderr, "deepsweep: listening on http://127.0.0.1:%d\n", PORT);
+              fprintf(stderr, "deepsweep %s: listening on http://127.0.0.1:%d\n", VER, PORT);
+              brief();
               for (;;) {
                   fd_set rf; struct timeval tv = {3600, 0};
                   FD_ZERO(&rf); FD_SET(s, &rf);
@@ -487,6 +667,12 @@ jobs:
               const char *c = argc > 1 ? argv[1] : "help";
               g_out = stdout;
               if (!strcmp(c, "serve")) return serve();
+              if (!strcmp(c, "diag")) {
+                  g_tee = fopen(DIAG_PATH, "w");
+                  run_diag();
+                  tee_close();
+                  return 0;
+              }
               if (!strcmp(c, "scan") || !strcmp(c, "clean")) {
                   const char *l = argc > 2 ? argv[2] : "safe";
                   int lv = !strcmp(l, "safe") ? 1 : !strcmp(l, "deep") ? 2 : !strcmp(l, "max") ? 3 : 0;
@@ -497,7 +683,7 @@ jobs:
                   if (!strcmp(c, "scan")) run_clean(3, 1); else run_clean(lv, 0);
                   return 0;
               }
-              fputs("deepsweep scan | clean [safe|deep|max] | serve\nWeb UI: http://127.0.0.1:" STR(PORT) "\n", stdout);
+              fputs("deepsweep scan | clean [safe|deep|max] | diag | serve\nWeb UI: http://127.0.0.1:" STR(PORT) "\n", stdout);
               return 0;
           }
           DSC
@@ -547,8 +733,9 @@ jobs:
           <button class="go" onclick="run('clean','&l=1')">Safe clean<small>Logs, temp files, package downloads, Sileo and Zebra caches.</small></button>
           <button onclick="run('clean','&l=2','Deep clean empties app caches, so some apps re-download data. Continue?')">Deep clean<small>Safe plus app, extension and system caches, snapshots.</small></button>
           <button class="max" onclick="run('clean','&l=3','Max clean also wipes saved app state and old system caches. Reboot afterwards. Continue?')">Max clean<small>Deep plus every system cache, saved app state, old log archives.</small></button>
-          <div class="card"><pre id="log">Ready.</pre></div>
-          <p>Only caches, logs and temp files are touched. Safari data (cache, cookies, history, logins), Documents, Photos, Messages and Keychain are never touched. Close busy apps first and reboot after Deep or Max. Protected apps: put one bundle id per line in /var/jb/etc/deepsweep/exclude.txt (a trailing * works as a prefix).</p>
+          <button onclick="run('diag')">Diagnostics<small>Checks which folders DeepSweep can read and delete from. Run it if anything fails, then copy the log.</small></button>
+          <div class="card"><pre id="log">Ready.</pre><button id="cpb" onclick="cp()" style="margin:10px 0 0;text-align:center">Copy log</button></div>
+          <p>Only caches, logs and temp files are touched. Safari data (cache, cookies, history, logins), Documents, Photos, Messages and Keychain are never touched. Close busy apps first and reboot after Deep or Max. Protected apps: put one bundle id per line in /var/jb/etc/deepsweep/exclude.txt (a trailing * works as a prefix). Logs are saved in /var/jb/var/log/ (deepsweep-last.txt, deepsweep-diag.txt).</p>
           </main><script>
           var T="@T@",busy=0;
           function $(i){return document.getElementById(i)}
@@ -556,6 +743,7 @@ jobs:
           function gb(n){return(n/1073741824).toFixed(1)+" GB"}
           function st(){var x=new XMLHttpRequest();x.open("GET",u("status"));x.onload=function(){if(x.status!=200){$("log").textContent="Session expired. Reload this page.";return}var s=JSON.parse(x.responseText);$("free").textContent=gb(s.free)+" free of "+gb(s.total);$("fill").style.width=(100*(s.total-s.free)/s.total)+"%";$("auto").checked=!!s.auto};x.send()}
           function run(c,q,ask){if(busy||(ask&&!confirm(ask)))return;busy=1;document.body.className="busy";var l=$("log"),x=new XMLHttpRequest();l.textContent="Working...";x.open("GET",u(c,q));x.onprogress=function(){l.textContent=x.responseText;l.scrollTop=l.scrollHeight};x.onloadend=function(){l.textContent=x.responseText||"Error "+x.status;busy=0;document.body.className="";st()};x.send()}
+          function cp(){var t=$("log").textContent,b=$("cpb");function fb(){var r=document.createRange();r.selectNodeContents($("log"));var g=getSelection();g.removeAllRanges();g.addRange(r);try{document.execCommand("copy")}catch(e){}b.textContent="Copied"}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(function(){b.textContent="Copied"},fb)}else fb()}
           $("auto").onchange=function(){var x=new XMLHttpRequest();x.open("GET",u("auto","&on="+(this.checked?1:0)));x.send()};
           st();
           </script></body></html>
