@@ -48,7 +48,7 @@ jobs:
           cat > lbx/control <<'LBX_EOF'
           Package: com.lumenext.resources
           Name: LumenBoard Resources (prototype)
-          Version: 0.4.8
+          Version: 0.4.9
           Architecture: iphoneos-arm64
           Description: Bundles/ and UIImages/ theme folders for LumenBoard themes (SpringBoard and Settings)
           Maintainer: lumenext
@@ -73,7 +73,7 @@ jobs:
           </plist>
           LBX_EOF
           cat > lbx/Tweak.x <<'LBX_EOF'
-          // LumenBoard Resources Extension 0.4.8 (prototype, built on GitHub but not tested by its author)
+          // LumenBoard Resources Extension 0.4.9 (prototype, built on GitHub but not tested by its author)
           //
           // LumenBoard themes app icons only. Many themes also ship WinterBoard/Anemone style folders:
           //   Bundles/<bundle id>/<file>   files that replace resources inside a system bundle
@@ -182,12 +182,18 @@ jobs:
           //
           // 0.4.8: the rows of the Settings list below Privacy & Security are named too: Game Center, iCloud, Wallet (App Store
           // first when the list has it), Apps and Developer, so the theme's icons for them are used.
+          //
+          // 0.4.9: Settings rows of an app that is not Apple's (Home Workouts, your own Music and Movies) and rows of a device
+          // (Bluetooth Keyboard) keep their own icon; they used to get the theme's Home, Music, Movies and Bluetooth icons because
+          // their names are or start with one of the theme's icon names. survey-reminders.txt also says where Reminders, Clock and
+          // Notes sit in the Home Screen layout (page, position, folder), read from SpringBoard's icon model.
 
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
+          #import <objc/message.h>
 
-          #define LBX_VERSION @"0.4.8"
+          #define LBX_VERSION @"0.4.9"
           #define LBX_ROOT    @"/var/jb"
           #define LBX_THEMES  LBX_ROOT @"/Library/Themes"
           #define LBX_DIR     LBX_ROOT @"/var/mobile/Library/LumenBoardResources"
@@ -1169,6 +1175,27 @@ jobs:
               return keys;
           }
 
+          // 0.4.9: what kind of row this is, from its specifier: "app" for an app that is not Apple's (its id is a bundle id that
+          // does not start with com.apple.), "device" for a Bluetooth device or another row whose id is a UUID. Such a row keeps
+          // the icon it has: a name like "Home Workouts" or "Bluetooth Keyboard" only happens to start with the name of one of the
+          // theme's icons, and an app of your own called "Music" is not Apple's Music.
+          static NSString *LBXRowOwnerKind(UIView *cell) {
+              @try {
+                  if ([NSStringFromClass([cell class]) hasPrefix:@"BT"]) return @"device";
+                  if (![cell respondsToSelector:NSSelectorFromString(@"specifier")]) return nil;
+                  id spec = [cell valueForKey:@"specifier"];
+                  id props = spec ? [spec valueForKey:@"properties"] : nil;
+                  if (![props isKindOfClass:[NSDictionary class]]) return nil;
+                  id ident = ((NSDictionary *)props)[@"id"];
+                  if (![ident isKindOfClass:[NSString class]]) return nil;
+                  NSString *text = (NSString *)ident;
+                  if (text.length == 36 && [text characterAtIndex:8] == '-' && [text characterAtIndex:13] == '-') return @"device";
+                  if ([text rangeOfString:@"."].location != NSNotFound && ![text.lowercaseString hasPrefix:@"com.apple."]) return @"app";
+              } @catch (NSException *exception) {
+              }
+              return nil;
+          }
+
           // Settings rows (PSTableCell) carry a PSSpecifier; its id and property names say which row this is.
           static NSString *LBXSpecInfo(UIView *cell) {
               @try {
@@ -1330,7 +1357,9 @@ jobs:
                           NSString *title = leading ? LBXRowTitle(cell) : nil;
                           if (title.length) {
                               NSArray *keys = LBXRowKeys(cell, title);
-                              NSString *stem = LBXMatchStem(keys, realCell);
+                              NSString *owner = LBXRowOwnerKind(cell);
+                              NSString *stem = owner ? nil : LBXMatchStem(keys, realCell);
+                              if (owner) keys = [keys arrayByAddingObject:[NSString stringWithFormat:@"kept:%@", owner]];
                               NSString *path = stem ? LBXImagePath(@"", stem, LBXScreenScale(), LBXIsPad()) : nil;
                               if (path) result = LBXFittedImage(path, image);
                               LBXRecordRow(view, cell, title, keys, image, stem, path, result != nil);
@@ -2925,6 +2954,98 @@ jobs:
               return fixed;
           }
 
+          // 0.4.9: walks a folder of SpringBoard's icon model (the root folder, or the folder of a folder icon) and writes down
+          // where the wanted bundle ids are, whether or not their page is on screen. Everything is read with key-value coding and
+          // an exception only ends that branch.
+          static void LBXFindIconsInFolder(id folder, NSString *place, NSSet *wanted, NSMutableArray *found, int depth) {
+              if (!folder || depth > 3) return;
+              NSArray *lists = nil;
+              @try { lists = [folder valueForKey:@"lists"]; } @catch (NSException *exception) { return; }
+              if (![lists isKindOfClass:[NSArray class]]) return;
+              NSUInteger pageNumber = 0;
+              for (id list in lists) {
+                  pageNumber++;
+                  NSArray *icons = nil;
+                  @try { icons = [list valueForKey:@"icons"]; } @catch (NSException *exception) { continue; }
+                  if (![icons isKindOfClass:[NSArray class]]) continue;
+                  NSUInteger position = 0;
+                  for (id icon in icons) {
+                      position++;
+                      NSString *bundleID = nil;
+                      @try {
+                          id value = [icon respondsToSelector:NSSelectorFromString(@"applicationBundleID")] ? [icon valueForKey:@"applicationBundleID"] : nil;
+                          if (![value isKindOfClass:[NSString class]] && [icon respondsToSelector:NSSelectorFromString(@"leafIdentifier")]) {
+                              value = [icon valueForKey:@"leafIdentifier"];
+                          }
+                          if ([value isKindOfClass:[NSString class]]) bundleID = (NSString *)value;
+                      } @catch (NSException *exception) {
+                      }
+                      if (bundleID && [wanted containsObject:bundleID]) {
+                          [found addObject:[NSString stringWithFormat:@"%@ is at %@page %lu of %lu, position %lu", bundleID, place,
+                                            (unsigned long)pageNumber, (unsigned long)lists.count, (unsigned long)position]];
+                      }
+                      if ([icon respondsToSelector:NSSelectorFromString(@"folder")]) {
+                          id inner = nil;
+                          NSString *name = @"?";
+                          @try {
+                              inner = [icon valueForKey:@"folder"];
+                              id displayName = inner ? [inner valueForKey:@"displayName"] : nil;
+                              if ([displayName isKindOfClass:[NSString class]]) name = (NSString *)displayName;
+                          } @catch (NSException *exception) {
+                          }
+                          if (inner) {
+                              NSString *innerPlace = [NSString stringWithFormat:@"%@page %lu position %lu, in the folder \"%@\", ", place,
+                                                      (unsigned long)pageNumber, (unsigned long)position, name];
+                              LBXFindIconsInFolder(inner, innerPlace, wanted, found, depth + 1);
+                          }
+                      }
+                  }
+              }
+          }
+
+          // One line per bundle id: where it sits in the Home Screen layout, or that it is not in it.
+          static NSString *LBXHomeScreenLayoutNotes(NSArray *bundleIDs) {
+              NSMutableArray *found = [NSMutableArray array];
+              NSMutableString *notes = [NSMutableString string];
+              BOOL read = NO;
+              @try {
+                  Class controllerClass = NSClassFromString(@"SBIconController");
+                  SEL sharedSelector = NSSelectorFromString(@"sharedInstance");
+                  id controller = (controllerClass && [controllerClass respondsToSelector:sharedSelector])
+                      ? ((id (*)(id, SEL))objc_msgSend)((id)controllerClass, sharedSelector) : nil;
+                  id root = nil;
+                  for (NSString *path in @[@"iconManager.rootFolder", @"iconManager.iconModel.rootFolder", @"model.rootFolder", @"iconModel.rootFolder"]) {
+                      @try { root = [controller valueForKeyPath:path]; } @catch (NSException *exception) { root = nil; }
+                      if (root) {
+                          [notes appendFormat:@"  (layout read through %@, a %@)\n", path, NSStringFromClass([root class])];
+                          break;
+                      }
+                  }
+                  if (root) {
+                      read = YES;
+                      LBXFindIconsInFolder(root, @"", [NSSet setWithArray:bundleIDs], found, 0);
+                  } else {
+                      [notes appendString:@"  (could not reach the root folder of the icon model)\n"];
+                  }
+              } @catch (NSException *exception) {
+                  [notes appendFormat:@"  (looking up the layout failed: %@)\n", exception.name];
+              }
+              NSMutableString *out = [NSMutableString string];
+              for (NSString *bundleID in bundleIDs) {
+                  NSString *hit = nil;
+                  for (NSString *line in found) {
+                      if ([line hasPrefix:[bundleID stringByAppendingString:@" is at"]]) { hit = line; break; }
+                  }
+                  if (!hit) {
+                      hit = read ? [NSString stringWithFormat:@"%@ is not in the Home Screen layout (on no page and in no folder, or hidden)", bundleID]
+                                 : [NSString stringWithFormat:@"%@: the layout could not be read", bundleID];
+                  }
+                  [out appendFormat:@"  %@\n", hit];
+              }
+              [out appendString:notes];
+              return out;
+          }
+
           static void LBXWriteRemindersSurvey(void) {
               @try {
                   NSMutableString *out = [NSMutableString stringWithFormat:@"LumenBoard Resources %@ Reminders icon survey (read-only, nothing is replaced)\n", LBX_VERSION];
@@ -2932,6 +3053,8 @@ jobs:
 
                   if (!gRemindersStaticText) gRemindersStaticText = LBXRemindersStaticText();
                   [out appendString:gRemindersStaticText];
+                  [out appendString:@"\nWHERE THE ICONS SIT IN THE HOME SCREEN LAYOUT (read from SpringBoard's icon model, so it works for pages that are not on screen):\n"];
+                  [out appendString:LBXHomeScreenLayoutNotes(@[@"com.apple.reminders", @"com.apple.mobiletimer", @"com.apple.mobilenotes"])];
 
                   NSMutableArray *iconViews = [NSMutableArray array];
                   Class iconViewClass = NSClassFromString(@"SBIconView");
@@ -3296,7 +3419,7 @@ jobs:
           }
           LBX_EOF
           cat > lbx/README.md <<'LBX_EOF'
-          # LumenBoard Resources (prototype 0.4.8)
+          # LumenBoard Resources (prototype 0.4.9)
 
           Adds the two non-icon theme folders that LumenBoard does not read:
 
@@ -3361,6 +3484,8 @@ jobs:
           seen, so its page (or its folder) can be opened at any time.
           0.4.8: the Settings list rows below Privacy & Security (Game Center, iCloud, Wallet, Apps, Developer) are named by position
           too, so the theme's icons for them are used when it has them.
+          0.4.9: Settings rows of apps that are not Apple's and Bluetooth device rows keep their own icon (the report line shows
+          `kept:app` or `kept:device`). `survey-reminders.txt` says where Reminders, Clock and Notes sit in the Home Screen layout.
           Known side effect: a row in the Apps list whose title equals an icon name (for example a third-party app
           called "Battery") can get that icon too.
 
