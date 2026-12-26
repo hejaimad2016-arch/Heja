@@ -3,6 +3,7 @@
 # 2. Actions tab -> DeepSweep -> Run workflow (it also runs whenever this file is pushed).
 # 3. When it is green: Releases -> latest -> tap the .deb and open it in Sileo, Zebra or Filza.
 # 4. Open http://127.0.0.1:7788 in Safari (Share -> Add to Home Screen for an icon).
+# 5. The page asks once for the key in /var/jb/etc/deepsweep/key.txt (open it in Filza, copy, paste).
 name: DeepSweep
 
 on:
@@ -86,9 +87,13 @@ jobs:
           #define AUTO_PATH CONF_DIR "/auto"
           #define LAST_PATH CONF_DIR "/last-auto"
           #define ALOG_PATH P_ROOT "/var/jb/var/log/deepsweep-auto.log"
+          #define KEY_PATH  CONF_DIR "/key.txt"
+          #define EX_MAX 512
           #define R(p) P_ROOT p
           #define D "/var/mobile/Containers/Data/"
-          #define VER "1.1"
+          #ifndef VER
+          #define VER "dev"
+          #endif
           #ifdef DS_TEST
           #define DS_WAIT 20000
           #else
@@ -134,7 +139,7 @@ jobs:
            /* ---- MAX: aggressive, reboot afterwards ---- */
            {"All system caches (>1d)", 3, R("/var/mobile/Library/Caches"), 24, 0},
            {"Saved app state", 3, R(D "Application/*/Library/Saved Application State"), 0, 0},
-           {"Hidden caches inside apps", 3, R(D "Application/*/Library"), 0,
+           {"Hidden caches inside apps (>1d)", 3, R(D "Application/*/Library"), 24,
               "dir:cache|caches|.cache|tmp|temp|gpucache|code cache|shadercache|grshadercache|dawncache|crashpad|logs|thumbnails|thumbs|imagecache|image_cache|diskcache|disk_cache|networkcache|httpcache|webcache"},
            {"Old log archives (>1d)", 3,
               R("/var/db/diagnostics/Persist") "|" R("/var/db/diagnostics/Special") "|" R("/var/db/diagnostics/HighVolume") "|"
@@ -151,7 +156,7 @@ jobs:
           static const Row *g_row;
           static time_t g_cut;
           static unsigned long long g_b, g_n;
-          static char g_ex[64][128];
+          static char g_ex[EX_MAX][128];
           static int g_nex;
           static int g_nbuiltin;   /* first g_nbuiltin entries of g_ex are built in, the rest come from exclude.txt */
           static struct { char id[96]; unsigned long long b; } g_apps[256];
@@ -160,7 +165,7 @@ jobs:
           static int g_nprot;
           #define SEEN_N (1u << 20)
           static unsigned long long *g_seen;
-          static char g_tok[33];
+          static char g_key[33];   /* access key of the web page, see load_key() */
           static FILE *g_tee;
           static unsigned long g_rerr, g_terr, g_dprob;   /* errors in this row / this run / diagnostic problems */
           static unsigned long g_blk;                     /* items iOS blocks even for root (data vaults) */
@@ -231,7 +236,7 @@ jobs:
                   snprintf(g_ex[g_nex++], sizeof g_ex[0], "%s", builtin[i]);
               g_nbuiltin = g_nex;
               if (!(f = fopen(EX_PATH, "r"))) return;
-              while (g_nex < 64 && fgets(l, sizeof l, f)) {
+              while (g_nex < EX_MAX && fgets(l, sizeof l, f)) {
                   char *p = l; size_t n;
                   l[strcspn(l, "\r\n")] = 0;
                   while (*p == ' ' || *p == '\t') p++;
@@ -319,11 +324,11 @@ jobs:
           }
 
           static int stateful(const char *n) {   /* age-filtered rows never touch databases, plists or LaunchServices stores */
-              static const char *sfx[] = {".db", ".sqlite", ".sqlite3", "-wal", "-shm", "-journal", ".realm", ".plist", ".csstore"};
+              static const char *sfx[] = {".db", ".sqlite", ".sqlite3", "-wal", "-shm", "-journal", ".realm", ".plist", ".csstore", ".sqlitedb", ".storedata"};
               size_t l = strlen(n);
               for (size_t i = 0; i < sizeof sfx / sizeof *sfx; i++) {
                   size_t s = strlen(sfx[i]);
-                  if (l >= s && !strcmp(n + l - s, sfx[i])) return 1;
+                  if (l >= s && !strcasecmp(n + l - s, sfx[i])) return 1;
               }
               return 0;
           }
@@ -334,6 +339,33 @@ jobs:
 
           static const char *g_root;
           static size_t g_rootlen;
+          static int g_incont;   /* walking an app container: do_root already checked its protection */
+          static int entry_hit(const char *entry, const char *bid);
+          
+          static int prot_path(const char *s) {   /* outside containers: is a folder or file named after a protected app? */
+              char comp[256];
+              while (*s) {
+                  size_t n;
+                  while (*s == '/') s++;
+                  n = strcspn(s, "/");
+                  if (n && n < sizeof comp) {
+                      memcpy(comp, s, n); comp[n] = 0;
+                      for (int i = 0; i < g_nex; i++) if (entry_hit(g_ex[i], comp)) return 1;
+                  }
+                  s += n;
+              }
+              return 0;
+          }
+          
+          static int has_journal(const char *p) {   /* a database under any name stays together with its journal */
+              static const char *sfx[] = {"-wal", "-journal"};
+              char j[1400]; struct stat st;
+              for (int i = 0; i < 2; i++) {
+                  snprintf(j, sizeof j, "%.1300s%s", p, sfx[i]);
+                  if (!lstat(j, &st)) return 1;
+              }
+              return 0;
+          }
 
           static int name_match(const char *list, const char *base, int exact_ci) {   /* any '|' separated pattern */
               char pat[128]; const char *s = list;
@@ -377,7 +409,8 @@ jobs:
                   if (!strncmp(g_row->names, "dir:", 4)) { if (!in_cachedir(p, g_row->names + 4)) return 0; }
                   else if (!name_match(g_row->names, base, 0)) return 0;
               }
-              if (g_cut && (sb->st_mtime >= g_cut || stateful(base))) return 0;
+              if (g_cut && (sb->st_mtime >= g_cut || stateful(base) || has_journal(p))) return 0;
+              if (!g_incont && prot_path(p + (strrchr(g_root, '/') - g_root))) return 0;
               if (g_dry && seen(sb->st_dev, sb->st_ino)) return 0;
               if (!g_dry && unlink(p) != 0) { note_err("cannot delete", p, errno); return 0; }
               g_n++;
@@ -399,7 +432,8 @@ jobs:
               struct stat st; char cr[1024], mp[1100], bid[128] = "";
               if (lstat(root, &st)) { if (errno != ENOENT) note_err("cannot stat", root, errno); return; }
               if (!S_ISDIR(st.st_mode)) return;                                 /* real directories only */
-              if (cont_root(root, cr, sizeof cr)) {
+              g_incont = cont_root(root, cr, sizeof cr);
+              if (g_incont) {
                   size_t n = 0; char *m;
                   snprintf(mp, sizeof mp, "%s/.com.apple.mobile_container_manager.metadata.plist", cr);
                   if (!(m = slurp(mp, &n))) { note_err("cannot read app id", mp, errno); return; }   /* cannot identify the app: leave it alone */
@@ -772,9 +806,10 @@ jobs:
           }
 
           static int excl_save(char *raw) {   /* rewrite exclude.txt from the page; only safe characters are accepted. -1 = failed */
-              char ent[64][128]; int n = 0; char *tok, *sp; FILE *f;
+              static char ent[EX_MAX][128]; int n = 0; char *tok, *sp; FILE *f;
               urldecode(raw);
-              for (tok = strtok_r(raw, "\n", &sp); tok && n < 60; tok = strtok_r(NULL, "\n", &sp)) {
+              for (tok = strtok_r(raw, "\n", &sp); tok; tok = strtok_r(NULL, "\n", &sp)) {
+                  if (n >= 500) return -1;   /* fail loudly rather than drop a protection */
                   size_t l = strcspn(tok, "\r"), i; int ok = 1;
                   tok[l] = 0;
                   if (l < 4 || l > 120) continue;
@@ -962,13 +997,13 @@ jobs:
           }
 
           static void run_orphan_del(char *ids) {
-              unsigned long long f0, f1, t0, tot = 0; time_t now = time(NULL); char *tok, *sp; int n = 0;
+              unsigned long long f0, f1, t0, tot = 0; time_t now = time(NULL); char *tok, *sp;
               fsinfo(&f0, &t0);
               load_ex();
               g_dry = 0; g_terr = 0; g_rerr = 0; g_e1[0] = 0; g_blk = 0; g_nblkn = 0;
               OUT("DeepSweep %s - leftover app data removal\n\n", VER);
               if (!build_installed()) { OUT("Cannot verify which apps are installed, nothing was deleted.\n"); FL(); return; }
-              for (tok = strtok_r(ids, ",", &sp); tok && n < 40; tok = strtok_r(NULL, ",", &sp), n++)
+              for (tok = strtok_r(ids, ",", &sp); tok; tok = strtok_r(NULL, ",", &sp))
                   if (wipe_container(tok, now)) tot += g_wb;
               if (g_blk) OUT("\nBlocked by iOS (skipped, normal): %lu items\n", g_blk);
               if (g_terr) OUT("\n%lu access errors. First: %s\n", g_terr, g_e1);
@@ -1107,9 +1142,14 @@ jobs:
           }
 
           static int ram_scan(void) {
+              int top = 0;
               load_ex();
               if (provider_scan() < 0) return -1;
-              for (int i = 0; i < g_npr; i++) classify(&g_pr[i]);
+              for (int i = 0; i < g_npr; i++) if (g_pr[i].prio > top) top = g_pr[i].prio;
+              for (int i = 0; i < g_npr; i++) {
+                  if (top > 21 && g_pr[i].prio > 0) g_pr[i].prio /= 10;   /* iOS 16+ multiplied the jetsam bands by 10 */
+                  classify(&g_pr[i]);
+              }
               return g_npr;
           }
 
@@ -1294,22 +1334,40 @@ jobs:
 
           static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-          static void own_add(const char *line, size_t n) {
-              char *e; size_t pl = strlen(P_ROOT);
+          static char g_cdir[PATH_MAX], g_creal[PATH_MAX];
+          static void canon(const char *path, char *out, size_t n) {   /* follow linked folders (DynamicLibraries -> TweakInject) */
+              const char *s = strrchr(path, '/'); char dir[PATH_MAX]; size_t l = s ? (size_t)(s - path) : 0;
+              if (!l || l >= sizeof dir) { snprintf(out, n, "%s", path); return; }
+              memcpy(dir, path, l); dir[l] = 0;
+              if (strcmp(dir, g_cdir)) {
+                  snprintf(g_cdir, sizeof g_cdir, "%s", dir);
+                  if (!realpath(dir, g_creal)) snprintf(g_creal, sizeof g_creal, "%s", dir);
+              }
+              snprintf(out, n, "%s%s", g_creal, s);
+          }
+          
+          static void own_push(const char *path) {
+              char *e;
               if (g_nown == g_capown) {
                   size_t nc = g_capown ? g_capown * 2 : 4096; char **t = realloc(g_own, nc * sizeof *t);
                   if (!t) return;
                   g_own = t; g_capown = nc;
               }
-              if (!(e = malloc(pl + n + 1))) return;
-              memcpy(e, P_ROOT, pl); memcpy(e + pl, line, n); e[pl + n] = 0;
-              g_own[g_nown++] = e;
+              if ((e = strdup(path))) g_own[g_nown++] = e;
+          }
+          
+          static void own_add(const char *line, size_t n) {   /* a package file, under its listed path and its real one */
+              char raw[PATH_MAX], real[PATH_MAX];
+              snprintf(raw, sizeof raw, "%s%.*s", P_ROOT, (int)n, line);
+              canon(raw, real, sizeof real);
+              own_push(raw);
+              if (strcmp(raw, real)) own_push(real);
           }
 
           static int tw_load_owned(void) {   /* dpkg's file lists of the installed packages. Returns how many lists were read */
               glob_t g; int files = 0;
               for (size_t i = 0; i < g_nown; i++) free(g_own[i]);
-              g_nown = 0;
+              g_nown = 0; g_cdir[0] = 0;
               if (glob(R("/var/jb/var/lib/dpkg/info/*.list"), GLOB_NOSORT, NULL, &g) != 0) return 0;
               for (size_t k = 0; k < g.gl_pathc; k++) {
                   FILE *f = fopen(g.gl_pathv[k], "r"); char l[1100], id[200]; const char *b; size_t bl;
@@ -1413,7 +1471,7 @@ jobs:
               g_ncd++;
           }
 
-          static void tw_scan_prefs(const char *dir) {   /* settings files nobody installed claims */
+          static void tw_scan_prefs(const char *dir, int ios) {   /* settings files nobody installed claims */
               DIR *d = opendir(dir); struct dirent *e;
               if (!d) return;
               while ((e = readdir(d))) {
@@ -1422,6 +1480,7 @@ jobs:
                   snprintf(dom, sizeof dom, "%.*s", (int)(l - 6 > 190 ? 190 : l - 6), e->d_name);
                   if (!strncmp(dom, "com.apple.", 10) || !strncmp(dom, "group.", 6) || !strncmp(dom, "systemgroup.", 12) ||
                       !strncmp(dom, "kCFPreferences", 14) || !strncmp(dom, "NSGlobalDomain", 14)) continue;
+                  if (ios && (!strchr(dom, '.') || strchr(dom, '.') == strrchr(dom, '.'))) continue;   /* iOS keeps its own files here: only com.vendor.name */
                   if (tw_protected(dom) || tw_owned_name(dom)) continue;
                   snprintf(pth, sizeof pth, "%.1000s/%.255s", dir, e->d_name);
                   cand_add("settings", pth);
@@ -1443,14 +1502,15 @@ jobs:
               closedir(d);
           }
 
-          static void tw_scan_payload(const char *dir) {   /* tweak files that no installed package lists */
+          static void tw_scan_payload(const char *dir, const char *rdir) {   /* tweak files that no installed package lists */
               DIR *d = opendir(dir); struct dirent *e;
               if (!d) return;
               while ((e = readdir(d))) {
-                  char pth[1300];
+                  char pth[1300], real[PATH_MAX + 256];
                   if (e->d_name[0] == '.') continue;
                   snprintf(pth, sizeof pth, "%.1000s/%.255s", dir, e->d_name);
-                  if (!tw_owned_path(pth)) cand_add("unowned", pth);
+                  snprintf(real, sizeof real, "%s/%.255s", rdir, e->d_name);
+                  if (!tw_owned_path(pth) && !tw_owned_path(real)) cand_add("unowned", pth);
               }
               closedir(d);
           }
@@ -1473,13 +1533,21 @@ jobs:
               if (!tw_load_owned()) { snprintf(g_twerr, sizeof g_twerr, "Cannot read the package file lists, so nothing is listed."); return -1; }
               tw_build_blob();
               if (!g_blobfull) {
-                  tw_scan_prefs(R("/var/jb/var/mobile/Library/Preferences"));
-                  tw_scan_prefs(R("/var/mobile/Library/Preferences"));
-                  tw_scan_prefs(R("/var/jb/var/root/Library/Preferences"));
+                  tw_scan_prefs(R("/var/jb/var/mobile/Library/Preferences"), 0);
+                  tw_scan_prefs(R("/var/mobile/Library/Preferences"), 1);
+                  tw_scan_prefs(R("/var/jb/var/root/Library/Preferences"), 0);
                   tw_scan_folders(R("/var/jb/var/mobile/Library"), skip1, (int)(sizeof skip1 / sizeof *skip1));
                   tw_scan_folders(R("/var/jb/var/mobile/Library/Application Support"), skip2, 1);
               }
-              for (size_t i = 0; i < sizeof pay / sizeof *pay; i++) tw_scan_payload(pay[i]);
+              {
+                  static char done[8][PATH_MAX]; int nd = 0;
+                  for (size_t i = 0; i < sizeof pay / sizeof *pay && nd < 8; i++) {   /* a linked folder is scanned once */
+                      int dup = 0;
+                      if (!realpath(pay[i], done[nd])) continue;
+                      for (int k = 0; k < nd; k++) if (!strcmp(done[k], done[nd])) dup = 1;
+                      if (!dup) { tw_scan_payload(pay[i], done[nd]); nd++; }
+                  }
+              }
               free(g_blob); g_blob = NULL;
               qsort(g_cd, (size_t)g_ncd, sizeof g_cd[0], cmp_cand);
               return g_ncd;
@@ -1530,12 +1598,12 @@ jobs:
           }
 
           static void run_tweak_del(char *ids) {
-              unsigned long long f0, f1, t0, tot = 0; char *tok, *sp; int n = 0;
+              unsigned long long f0, f1, t0, tot = 0; char *tok, *sp;
               fsinfo(&f0, &t0);
               g_dry = 0; g_terr = 0; g_rerr = 0; g_e1[0] = 0; g_blk = 0; g_nblkn = 0;
               OUT("DeepSweep %s - leftover tweak files removal\n\n", VER);
               if (tw_scan() < 0) { OUT("%s Nothing was deleted.\n", g_twerr); FL(); return; }
-              for (tok = strtok_r(ids, ",", &sp); tok && n < 40; tok = strtok_r(NULL, ",", &sp), n++) {
+              for (tok = strtok_r(ids, ",", &sp); tok; tok = strtok_r(NULL, ",", &sp)) {
                   unsigned long long id = strtoull(tok, NULL, 16); int found = -1;
                   if (strlen(tok) != 16) { OUT("skipped %.18s: not an item id\n", tok); continue; }
                   for (int i = 0; i < g_ncd; i++) if (g_cd[i].id == id) found = i;
@@ -1648,13 +1716,12 @@ jobs:
                       code, code == 200 ? "OK" : "Error", type);
           }
 
-          static void page(FILE *o) {
-              char b[16384], *t; size_t n; FILE *f = fopen(UI_PATH, "r");
+          static void page(FILE *o) {   /* no secret in here: any app on the iPad can fetch this page */
+              char b[4096]; size_t n; FILE *f = fopen(UI_PATH, "r");
               head(o, f ? 200 : 500, "text/html");
               if (!f) { fputs("ui.html is missing, reinstall the package\n", o); return; }
-              n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0;
-              if ((t = strstr(b, "@T@"))) { fwrite(b, 1, (size_t)(t - b), o); fputs(g_tok, o); fputs(t + 3, o); }
-              else fputs(b, o);
+              while ((n = fread(b, 1, sizeof b, f)) > 0) fwrite(b, 1, n, o);
+              fclose(f);
           }
 
           static void api(FILE *o, const char *cmd, const char *q) {
@@ -1674,11 +1741,11 @@ jobs:
               } else if (!strcmp(cmd, "orphans")) {
                   head(o, 200, "text/plain"); g_out = o; api_orphans();
               } else if (!strcmp(cmd, "orphan_del")) {
-                  char ids[2048] = "";
+                  static char ids[16384]; ids[0] = 0;
                   if (!qget(q, "ids", ids, sizeof ids)) { head(o, 400, "text/plain"); fputs("no ids\n", o); }
                   else { head(o, 200, "text/plain"); g_out = o; g_tee = fopen(LASTRUN_PATH, "w"); run_orphan_del(ids); tee_close(); hist_append(); }
               } else if (!strcmp(cmd, "excl")) {
-                  char list[4096] = ""; int n = -1;
+                  static char list[32768]; int n = -1; list[0] = 0;
                   head(o, 200, "text/plain");
                   if (qget(q, "list", list, sizeof list)) n = excl_save(list);
                   if (n < 0) fputs("error\n", o); else fprintf(o, "saved %d\n", n);
@@ -1687,7 +1754,7 @@ jobs:
               } else if (!strcmp(cmd, "tweak_purge")) {
                   head(o, 200, "text/plain"); g_out = o; g_tee = fopen(LASTRUN_PATH, "w"); run_purge(); tee_close(); hist_append();
               } else if (!strcmp(cmd, "tweak_del")) {
-                  char ids[2048] = "";
+                  static char ids[16384]; ids[0] = 0;
                   if (!qget(q, "ids", ids, sizeof ids)) { head(o, 400, "text/plain"); fputs("no ids\n", o); }
                   else { head(o, 200, "text/plain"); g_out = o; g_tee = fopen(LASTRUN_PATH, "w"); run_tweak_del(ids); tee_close(); hist_append(); }
               } else if (!strcmp(cmd, "dig")) {
@@ -1719,7 +1786,7 @@ jobs:
           }
 
           static void handle(int fd) {
-              char req[8192], m[8], url[4096], h[256], *q; size_t len = 0; FILE *o;
+              static char req[32768], url[32768]; char m[8], h[256], *q; size_t len = 0; FILE *o;
               int hostok;
               while (len < sizeof req - 1) {
                   ssize_t r = recv(fd, req + len, sizeof req - 1 - len, 0);
@@ -1727,9 +1794,8 @@ jobs:
                   len += (size_t)r; req[len] = 0;
                   if (strstr(req, "\r\n\r\n")) break;
               }
-              if (!len) return;
-              req[len] = 0;
-              if (sscanf(req, "%7s %4095s", m, url) != 2) return;
+              if (!len || !strstr(req, "\r\n\r\n")) return;   /* never act on a cut-off request */
+              if (sscanf(req, "%7s %32767s", m, url) != 2) return;
               if (!(o = fdopen(dup(fd), "w"))) return;
               hostok = hdr(req, "Host", h, sizeof h) && (!strcmp(h, "127.0.0.1:" STR(PORT)) || !strcmp(h, "localhost:" STR(PORT)));
               q = strchr(url, '?');
@@ -1741,19 +1807,35 @@ jobs:
                   char t[64] = "", org[256];
                   int bad = hdr(req, "Origin", org, sizeof org) &&
                             strcmp(org, "http://127.0.0.1:" STR(PORT)) && strcmp(org, "http://localhost:" STR(PORT));
-                  if (bad || !qget(q, "t", t, sizeof t) || strcmp(t, g_tok)) { head(o, 403, "text/plain"); fputs("forbidden - reload the page\n", o); }
+                  if (bad || !hdr(req, "X-DS-Key", t, sizeof t) || strcmp(t, g_key)) { head(o, 403, "text/plain"); fputs("forbidden - enter the access key\n", o); }
                   else api(o, url + 5, q);
               } else { head(o, 404, "text/plain"); fputs("not found\n", o); }
               fclose(o);
               g_out = stderr;
           }
 
+          static int load_key(void) {   /* the key file is root-only, so sandboxed apps cannot read it */
+              unsigned char rnd[8]; int fd; ssize_t n;
+              if ((fd = open(KEY_PATH, O_RDONLY)) >= 0) {
+                  n = read(fd, g_key, sizeof g_key - 1); close(fd);
+                  g_key[n > 0 ? n : 0] = 0; g_key[strcspn(g_key, " \r\n\t")] = 0;
+                  if (strlen(g_key) >= 16) { chmod(KEY_PATH, 0600); return 0; }
+              }
+              if ((fd = open("/dev/urandom", O_RDONLY)) < 0) return -1;
+              n = read(fd, rnd, sizeof rnd); close(fd);
+              if (n != (ssize_t)sizeof rnd) return -1;
+              for (int i = 0; i < 8; i++) snprintf(g_key + 2 * i, 3, "%02x", rnd[i]);
+              mkdir(CONF_DIR, 0755);
+              unlink(KEY_PATH);
+              if ((fd = open(KEY_PATH, O_WRONLY | O_CREAT | O_EXCL, 0600)) < 0) return -1;
+              n = write(fd, g_key, 16); close(fd);
+              return n == 16 ? 0 : -1;
+          }
+          
           static int serve(void) {
-              unsigned char rnd[16]; int fd, s, one = 1; struct sockaddr_in a;
+              int s, one = 1; struct sockaddr_in a;
               signal(SIGPIPE, SIG_IGN);
-              if ((fd = open("/dev/urandom", O_RDONLY)) < 0 || read(fd, rnd, 16) != 16) { perror("urandom"); return 1; }
-              close(fd);
-              for (int i = 0; i < 16; i++) snprintf(g_tok + 2 * i, 3, "%02x", rnd[i]);
+              if (load_key()) { perror("access key"); return 1; }
               s = socket(AF_INET, SOCK_STREAM, 0);
               setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
               memset(&a, 0, sizeof a);
@@ -1786,7 +1868,7 @@ jobs:
               if (!strcmp(c, "tweaks")) { api_tweaks(); return 0; }
               if (!strcmp(c, "purge")) { g_tee = fopen(LASTRUN_PATH, "w"); run_purge(); tee_close(); hist_append(); return 0; }
               if (!strcmp(c, "tweakdel") && argc > 2) {
-                  char ids[2048];
+                  char ids[16384];
                   snprintf(ids, sizeof ids, "%s", argv[2]);
                   g_tee = fopen(LASTRUN_PATH, "w"); run_tweak_del(ids); tee_close(); hist_append();
                   return 0;
@@ -1797,7 +1879,7 @@ jobs:
               if (!strcmp(c, "sysleft")) { run_sysleft(); return 0; }
               if (!strcmp(c, "orphans")) { api_orphans(); return 0; }
               if (!strcmp(c, "wipe") && argc > 2) {
-                  char ids[2048];
+                  char ids[16384];
                   snprintf(ids, sizeof ids, "%s", argv[2]);
                   g_tee = fopen(LASTRUN_PATH, "w");
                   run_orphan_del(ids);
@@ -1877,6 +1959,10 @@ jobs:
           p{color:var(--mut);font-size:12px;line-height:1.4}
           </style></head><body><main>
           <h1>DeepSweep</h1>
+          <div class="card" id="lock" hidden><b>Enter the access key</b>
+          <p>In Filza, open /var/jb/etc/deepsweep/key.txt, copy the text and paste it here. You only do this once.</p>
+          <input type="text" id="key" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <button class="go" style="margin:10px 0 0;text-align:center" onclick="unlock()">Unlock</button></div>
           <div class="card"><b id="free">...</b><div id="bar"><div id="fill"></div></div>
           <div id="ram"></div>
           <label><input type="checkbox" id="auto"> Daily auto-clean (Safe level)</label></div>
@@ -1911,15 +1997,16 @@ jobs:
           <div class="card"><pre id="log">Ready.</pre><button id="cpb" onclick="cp()" style="margin:10px 0 0;text-align:center">Copy log</button></div>
           <p>Only caches, logs and temp files are touched. Safari data (cache, cookies, history, logins), Documents, Photos, Messages and Keychain are never touched. Close busy apps first and reboot after Deep or Max. Protected apps: put one bundle id per line in /var/jb/etc/deepsweep/exclude.txt (a trailing * works as a prefix). Logs are saved in /var/jb/var/log/ (deepsweep-last.txt, deepsweep-diag.txt, and deepsweep-history.txt with every clean).</p>
           </main><script>
-          var T="@T@",busy=0;
+          var K="",busy=0;try{K=localStorage.getItem("dsk")||""}catch(e){}
           function $(i){return document.getElementById(i)}
-          function u(c,q){return"/api/"+c+"?t="+T+(q||"")}
+          function rq(c,q){var x=new XMLHttpRequest();x.open("GET","/api/"+c+"?a=1"+(q||""));x.setRequestHeader("X-DS-Key",K);return x}
+          function unlock(){K=$("key").value.trim();try{localStorage.setItem("dsk",K)}catch(e){}$("log").textContent="Ready.";st()}
           function gb(n){return(n/1073741824).toFixed(1)+" GB"}
-          function st(){var x=new XMLHttpRequest();x.open("GET",u("status"));x.onload=function(){if(x.status!=200){$("log").textContent="Session expired. Reload this page.";return}var s=JSON.parse(x.responseText);$("free").textContent=gb(s.free)+" free of "+gb(s.total);$("fill").style.width=(100*(s.total-s.free)/s.total)+"%";$("auto").checked=!!s.auto};x.send();ramInfo()}
-          function run(c,q,ask,done){if(busy||(ask&&!confirm(ask)))return;busy=1;document.body.className="busy";var l=$("log"),x=new XMLHttpRequest();l.textContent="Working...";l.scrollIntoView();x.open("GET",u(c,q));x.onprogress=function(){l.textContent=x.responseText;l.scrollTop=l.scrollHeight};x.onloadend=function(){l.textContent=x.responseText||"Error "+x.status;busy=0;document.body.className="";st();if(done)done()};x.send()}
+          function st(){var x=rq("status");x.onload=function(){$("lock").hidden=x.status!=403;if(x.status!=200){$("log").textContent=x.status==403?"Enter the access key above.":"Error "+x.status;return}var s=JSON.parse(x.responseText);$("free").textContent=gb(s.free)+" free of "+gb(s.total);$("fill").style.width=(100*(s.total-s.free)/s.total)+"%";$("auto").checked=!!s.auto};x.send();ramInfo()}
+          function run(c,q,ask,done){if(busy||(ask&&!confirm(ask)))return;busy=1;document.body.className="busy";var l=$("log"),x=rq(c,q);l.textContent="Working...";l.scrollIntoView();x.onprogress=function(){l.textContent=x.responseText;l.scrollTop=l.scrollHeight};x.onloadend=function(){l.textContent=x.responseText||"Error "+x.status;busy=0;document.body.className="";st();if(done)done()};x.send()}
           function cp(){var t=$("log").textContent,b=$("cpb");function fb(){var r=document.createRange();r.selectNodeContents($("log"));var g=getSelection();g.removeAllRanges();g.addRange(r);try{document.execCommand("copy")}catch(e){}b.textContent="Copied"}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(function(){b.textContent="Copied"},fb)}else fb()}
           function mb(n){n=+n;return n>=1073741824?(n/1073741824).toFixed(1)+" GB":n>=1048576?(n/1048576).toFixed(1)+" MB":n>=1024?Math.round(n/1024)+" KB":n+" B"}
-          function ajax(c,q,cb){var x=new XMLHttpRequest();x.open("GET",u(c,q));x.onloadend=function(){cb(x)};x.send()}
+          function ajax(c,q,cb){var x=rq(c,q);x.onloadend=function(){cb(x)};x.send()}
           function row(b,c,t){var l=document.createElement("label"),s=document.createElement("span");l.className="app";s.textContent=t;l.appendChild(c);l.appendChild(s);b.appendChild(l)}
           function box(){var c=document.createElement("input");c.type="checkbox";return c}
           function loadApps(){var b=$("applist");b.textContent="Loading...";ajax("apps","",function(x){b.textContent="";if(x.status!=200){b.textContent="Could not load the app list.";return}x.responseText.split("\n").forEach(function(l){var f=l.split("\t"),c;if(f.length<5)return;c=box();c.checked=f[4]!="-";if(f[0]=="A"){c.disabled=f[4]=="b"||f[4]=="r";if(!c.disabled)c.dataset.id=f[1];row(b,c,f[2]+" - "+mb(f[3])+" cache"+(f[4]=="b"?" (always protected)":f[4]=="r"?" (custom rule)":""))}else{c.dataset.id=f[1];row(b,c,f[1]+" (custom entry, app not installed)")}})})}
@@ -1932,7 +2019,7 @@ jobs:
           function dig(){run("dig","&path="+encodeURIComponent($("digpath").value))}
           function findTweaks(){var b=$("twlist");b.textContent="Searching...";ajax("tweaks","",function(x){var k=[],it=[],msg="",d,n=0,w;b.textContent="";if(x.status!=200){b.textContent="Failed ("+x.status+")";return}x.responseText.split("\n").forEach(function(l){var f=l.split("\t");if(f[0]=="E")msg=f[1];else if(f[0]=="K")k.push(f[1]);else if(f[0]=="L")it.push(f);else if(f[0]=="W")msg+=(msg?" ":"")+f[1]});if(k.length){d=document.createElement("button");d.textContent="Clean up "+k.length+" removed package(s)";d.onclick=function(){run("tweak_purge","","Purge the leftover settings of "+k.length+" removed package(s): "+k.slice(0,4).join(", ")+"?",findTweaks)};b.appendChild(d)}it.forEach(function(f){var c=box();c.dataset.id=f[1];c.disabled=+f[5]<7;row(b,c,(f[2]=="settings"?"Settings file":f[2]=="folder"?"Folder":"Not in any package")+": "+f[3]+" - "+mb(f[4])+(+f[5]<7?" (changed this week, kept)":", unchanged "+f[5]+" days"));n++});if(n){d=document.createElement("button");d.className="max";d.textContent="Delete selected";d.onclick=delTweaks;b.appendChild(d)}if(msg){w=document.createElement("div");w.textContent=msg;b.appendChild(w)}if(!n&&!k.length&&!msg)b.textContent="No leftovers found."})}
           function delTweaks(){var ids=[].filter.call($("twlist").querySelectorAll("input"),function(c){return c.checked}).map(function(c){return c.dataset.id});if(ids.length)run("tweak_del","&ids="+ids.join(","),"Permanently delete "+ids.length+" item(s)? A tweak you installed by hand can look like a leftover.",findTweaks)}
-          $("auto").onchange=function(){var x=new XMLHttpRequest();x.open("GET",u("auto","&on="+(this.checked?1:0)));x.send()};
+          $("auto").onchange=function(){rq("auto","&on="+(this.checked?1:0)).send()};
           st();
           </script></body></html>
           DSH
@@ -1967,6 +2054,7 @@ jobs:
           launchctl unload "$PL" >/dev/null 2>&1
           launchctl load "$PL" >/dev/null 2>&1 || launchctl bootstrap system "$PL" >/dev/null 2>&1
           echo "DeepSweep installed. Open http://127.0.0.1:7788 in Safari."
+          echo "Access key: open /var/jb/etc/deepsweep/key.txt in Filza."
           exit 0
           DSI
           cat > ds/ctl/prerm <<'DSR'
@@ -2038,7 +2126,7 @@ jobs:
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           BIN=ds/pkg/var/jb/usr/bin/deepsweep
           xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
-            -O2 -Wall -Wextra -o "$BIN" ds/src/deepsweep.c -framework CoreFoundation
+            -O2 -Wall -Wextra -DVER="\"$VER\"" -o "$BIN" ds/src/deepsweep.c -framework CoreFoundation
           plutil -lint ds/src/ent.plist ds/pkg/var/jb/Library/LaunchDaemons/com.deepsweep.daemon.plist
           sh -n ds/ctl/postinst && sh -n ds/ctl/prerm
           if command -v ldid >/dev/null 2>&1; then
