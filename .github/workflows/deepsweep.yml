@@ -1321,16 +1321,17 @@ jobs:
           }
 
           /* ---------------- files left behind by tweaks that were removed ---------------- */
-          #define BLOB_CAP (64u << 20)
           typedef struct { char path[600]; char kind[16]; unsigned long long b, id; long days; int locked; } Cand;
           static Cand g_cd[400];
           static int g_ncd;
           static char g_twerr[200];
           static char **g_own;                     /* every path that an installed package owns, sorted */
           static size_t g_nown, g_capown;
-          static char *g_blob;                     /* contents of installed tweak binaries and settings files, searched for names */
-          static size_t g_bloblen;
-          static int g_blobfull;
+          typedef struct { char name[200], path[700]; const char *kind; size_t len; int used; } Pend;
+          static Pend g_pend[800];                 /* settings files and folders still to be looked up in the tweak files */
+          static int g_npend;
+          static unsigned char g_first2[8192];     /* which two-character starts the waiting names have */
+          static char g_jbreal[PATH_MAX];          /* where /var/jb really points */
 
           static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
@@ -1343,7 +1344,10 @@ jobs:
                   snprintf(g_cdir, sizeof g_cdir, "%s", dir);
                   if (!realpath(dir, g_creal)) snprintf(g_creal, sizeof g_creal, "%s", dir);
               }
-              snprintf(out, n, "%s%s", g_creal, s);
+              size_t j = strlen(g_jbreal);
+              if (j && !strncmp(g_creal, g_jbreal, j) && (g_creal[j] == '/' || !g_creal[j]))
+                  snprintf(out, n, "%s%s%s", R("/var/jb"), g_creal + j, s);   /* keep the short form: less memory */
+              else snprintf(out, n, "%s%s", g_creal, s);
           }
           
           static void own_push(const char *path) {
@@ -1356,18 +1360,18 @@ jobs:
               if ((e = strdup(path))) g_own[g_nown++] = e;
           }
           
-          static void own_add(const char *line, size_t n) {   /* a package file, under its listed path and its real one */
+          static void own_add(const char *line, size_t n) {   /* stored once, with linked folders resolved */
               char raw[PATH_MAX], real[PATH_MAX];
               snprintf(raw, sizeof raw, "%s%.*s", P_ROOT, (int)n, line);
               canon(raw, real, sizeof real);
-              own_push(raw);
-              if (strcmp(raw, real)) own_push(real);
+              own_push(real);
           }
 
           static int tw_load_owned(void) {   /* dpkg's file lists of the installed packages. Returns how many lists were read */
               glob_t g; int files = 0;
               for (size_t i = 0; i < g_nown; i++) free(g_own[i]);
               g_nown = 0; g_cdir[0] = 0;
+              if (!realpath(R("/var/jb"), g_jbreal)) g_jbreal[0] = 0;
               if (glob(R("/var/jb/var/lib/dpkg/info/*.list"), GLOB_NOSORT, NULL, &g) != 0) return 0;
               for (size_t k = 0; k < g.gl_pathc; k++) {
                   FILE *f = fopen(g.gl_pathv[k], "r"); char l[1100], id[200]; const char *b; size_t bl;
@@ -1419,37 +1423,47 @@ jobs:
               return 0;
           }
 
-          static void tw_blob_add(const char *path) {
-              struct stat st; FILE *f; size_t n;
-              if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) return;
-              if (g_bloblen + (size_t)st.st_size + 1 > BLOB_CAP) { g_blobfull = 1; return; }
-              if (!(f = fopen(path, "rb"))) return;
-              n = fread(g_blob + g_bloblen, 1, (size_t)st.st_size, f);
-              fclose(f);
-              g_bloblen += n;
-              g_blob[g_bloblen++] = 0;
+          static int tw_known_name(const char *name) {   /* does an installed app or package carry this name? */
+              if (strlen(name) < 4) return 1;
+              for (int i = 0; i < g_ninst; i++) if (!strcasecmp(g_inst[i], name)) return 1;
+              for (size_t i = 0; i < g_nown; i++) if (comp_eq(g_own[i], name)) return 1;
+              return 0;
           }
-
-          static void tw_build_blob(void) {
+          static void pend_add(const char *name, const char *path, const char *kind) {
+              Pend *p; unsigned k;
+              if (g_npend >= (int)(sizeof g_pend / sizeof *g_pend) || strlen(path) >= sizeof g_pend->path) return;   /* left out = never offered */
+              p = &g_pend[g_npend++];
+              snprintf(p->name, sizeof p->name, "%s", name); snprintf(p->path, sizeof p->path, "%s", path);
+              p->kind = kind; p->len = strlen(p->name); p->used = 0;
+              k = (unsigned)(unsigned char)p->name[0] << 8 | (unsigned char)p->name[1];
+              g_first2[k >> 3] |= (unsigned char)(1u << (k & 7));
+          }
+          static void tw_search_file(const char *path) {   /* mark every waiting name that this file mentions */
+              static unsigned char buf[65536 + 256];
+              size_t keep = 0, n; struct stat st; FILE *f;
+              if (lstat(path, &st) || !S_ISREG(st.st_mode) || !(f = fopen(path, "rb"))) return;
+              while ((n = fread(buf + keep, 1, 65536, f)) > 0) {
+                  size_t len = keep + n;
+                  for (size_t i = 0; i + 1 < len; i++) {
+                      unsigned k = (unsigned)buf[i] << 8 | buf[i + 1];
+                      if (!(g_first2[k >> 3] & (1u << (k & 7)))) continue;
+                      for (int j = 0; j < g_npend; j++)
+                          if (!g_pend[j].used && i + g_pend[j].len <= len && !memcmp(buf + i, g_pend[j].name, g_pend[j].len)) g_pend[j].used = 1;
+                  }
+                  keep = len < 255 ? len : 255;   /* a name can straddle two pieces */
+                  memmove(buf, buf + len - keep, keep);
+              }
+              fclose(f);
+          }
+          static void tw_search_tweaks(void) {   /* installed tweak binaries and their settings pages */
               static const char *pats[] = {R("/var/jb/Library/MobileSubstrate/DynamicLibraries/*"), R("/var/jb/usr/lib/TweakInject/*"),
                                            R("/var/jb/Library/PreferenceBundles/*/*"), R("/var/jb/Library/PreferenceLoader/Preferences/*")};
-              g_bloblen = 0; g_blobfull = 0;
-              if (!(g_blob = malloc(BLOB_CAP))) { g_blobfull = 1; return; }
               for (size_t i = 0; i < sizeof pats / sizeof *pats; i++) {
                   glob_t g;
                   if (glob(pats[i], GLOB_NOSORT, NULL, &g) != 0) continue;
-                  for (size_t k = 0; k < g.gl_pathc; k++) tw_blob_add(g.gl_pathv[k]);
+                  for (size_t k = 0; k < g.gl_pathc; k++) tw_search_file(g.gl_pathv[k]);
                   globfree(&g);
               }
-          }
-
-          static int tw_owned_name(const char *name) {   /* does an installed app, package or tweak file know this name? */
-              size_t nl = strlen(name);
-              if (nl < 4) return 1;
-              for (int i = 0; i < g_ninst; i++) if (!strcasecmp(g_inst[i], name)) return 1;
-              for (size_t i = 0; i < g_nown; i++) if (comp_eq(g_own[i], name)) return 1;
-              if (g_blobfull) return 1;
-              return memmem(g_blob, g_bloblen, name, nl) != NULL;
           }
 
           static int tw_protected(const char *name) {
@@ -1481,9 +1495,9 @@ jobs:
                   if (!strncmp(dom, "com.apple.", 10) || !strncmp(dom, "group.", 6) || !strncmp(dom, "systemgroup.", 12) ||
                       !strncmp(dom, "kCFPreferences", 14) || !strncmp(dom, "NSGlobalDomain", 14)) continue;
                   if (ios && (!strchr(dom, '.') || strchr(dom, '.') == strrchr(dom, '.'))) continue;   /* iOS keeps its own files here: only com.vendor.name */
-                  if (tw_protected(dom) || tw_owned_name(dom)) continue;
+                  if (tw_protected(dom) || tw_known_name(dom)) continue;
                   snprintf(pth, sizeof pth, "%.1000s/%.255s", dir, e->d_name);
-                  cand_add("settings", pth);
+                  pend_add(dom, pth, "settings");
               }
               closedir(d);
           }
@@ -1495,22 +1509,22 @@ jobs:
                   char pth[1300]; int sk = 0;
                   if (e->d_name[0] == '.' || !strncmp(e->d_name, "com.apple.", 10)) continue;
                   for (int i = 0; i < nskip; i++) if (!strcasecmp(e->d_name, skip[i])) sk = 1;
-                  if (sk || tw_protected(e->d_name) || tw_owned_name(e->d_name)) continue;
+                  if (sk || tw_protected(e->d_name) || tw_known_name(e->d_name)) continue;
                   snprintf(pth, sizeof pth, "%.1000s/%.255s", dir, e->d_name);
-                  cand_add("folder", pth);
+                  pend_add(e->d_name, pth, "folder");
               }
               closedir(d);
           }
 
-          static void tw_scan_payload(const char *dir, const char *rdir) {   /* tweak files that no installed package lists */
+          static void tw_scan_payload(const char *dir) {   /* tweak files that no installed package lists */
               DIR *d = opendir(dir); struct dirent *e;
               if (!d) return;
               while ((e = readdir(d))) {
-                  char pth[1300], real[PATH_MAX + 256];
+                  char pth[1300], real[PATH_MAX];
                   if (e->d_name[0] == '.') continue;
                   snprintf(pth, sizeof pth, "%.1000s/%.255s", dir, e->d_name);
-                  snprintf(real, sizeof real, "%s/%.255s", rdir, e->d_name);
-                  if (!tw_owned_path(pth) && !tw_owned_path(real)) cand_add("unowned", pth);
+                  canon(pth, real, sizeof real);
+                  if (!tw_owned_path(real)) cand_add("unowned", pth);
               }
               closedir(d);
           }
@@ -1531,24 +1545,23 @@ jobs:
               load_ex();
               if (!build_installed()) { snprintf(g_twerr, sizeof g_twerr, "Cannot verify which apps are installed, so nothing is listed."); return -1; }
               if (!tw_load_owned()) { snprintf(g_twerr, sizeof g_twerr, "Cannot read the package file lists, so nothing is listed."); return -1; }
-              tw_build_blob();
-              if (!g_blobfull) {
-                  tw_scan_prefs(R("/var/jb/var/mobile/Library/Preferences"), 0);
-                  tw_scan_prefs(R("/var/mobile/Library/Preferences"), 1);
-                  tw_scan_prefs(R("/var/jb/var/root/Library/Preferences"), 0);
-                  tw_scan_folders(R("/var/jb/var/mobile/Library"), skip1, (int)(sizeof skip1 / sizeof *skip1));
-                  tw_scan_folders(R("/var/jb/var/mobile/Library/Application Support"), skip2, 1);
-              }
+              g_npend = 0; memset(g_first2, 0, sizeof g_first2);
+              tw_scan_prefs(R("/var/jb/var/mobile/Library/Preferences"), 0);
+              tw_scan_prefs(R("/var/mobile/Library/Preferences"), 1);
+              tw_scan_prefs(R("/var/jb/var/root/Library/Preferences"), 0);
+              tw_scan_folders(R("/var/jb/var/mobile/Library"), skip1, (int)(sizeof skip1 / sizeof *skip1));
+              tw_scan_folders(R("/var/jb/var/mobile/Library/Application Support"), skip2, 1);
+              tw_search_tweaks();
+              for (int i = 0; i < g_npend; i++) if (!g_pend[i].used) cand_add(g_pend[i].kind, g_pend[i].path);
               {
                   static char done[8][PATH_MAX]; int nd = 0;
                   for (size_t i = 0; i < sizeof pay / sizeof *pay && nd < 8; i++) {   /* a linked folder is scanned once */
                       int dup = 0;
                       if (!realpath(pay[i], done[nd])) continue;
                       for (int k = 0; k < nd; k++) if (!strcmp(done[k], done[nd])) dup = 1;
-                      if (!dup) { tw_scan_payload(pay[i], done[nd]); nd++; }
+                      if (!dup) { tw_scan_payload(pay[i]); nd++; }
                   }
               }
-              free(g_blob); g_blob = NULL;
               qsort(g_cd, (size_t)g_ncd, sizeof g_cd[0], cmp_cand);
               return g_ncd;
           }
@@ -1584,7 +1597,6 @@ jobs:
               for (int i = 0; i < nrc; i++) OUT("K\t%s\n", rc[i]);
               for (int i = 0; i < g_ncd; i++) OUT("L\t%016llx\t%s\t%s\t%llu\t%ld\n", g_cd[i].id, g_cd[i].kind, g_cd[i].path + strlen(P_ROOT), g_cd[i].b, g_cd[i].days);
               OUT("N\t%d\t%d\n", g_ncd, nrc);
-              if (g_blobfull) OUT("W\tThe installed tweaks are too big to compare, so settings files and data folders were not checked.\n");
           }
 
           static int rmvisit(const char *p, const struct stat *sb, int type, struct FTW *f) {   /* removes a leftover completely, folders included */
@@ -1750,7 +1762,7 @@ jobs:
                   if (qget(q, "list", list, sizeof list)) n = excl_save(list);
                   if (n < 0) fputs("error\n", o); else fprintf(o, "saved %d\n", n);
               } else if (!strcmp(cmd, "tweaks")) {
-                  head(o, 200, "text/plain"); g_out = o; api_tweaks();
+                  head(o, 200, "text/plain"); g_out = o; fputs("leftover search: started\n", stderr); api_tweaks(); fprintf(stderr, "leftover search: finished, %d items\n", g_ncd);
               } else if (!strcmp(cmd, "tweak_purge")) {
                   head(o, 200, "text/plain"); g_out = o; g_tee = fopen(LASTRUN_PATH, "w"); run_purge(); tee_close(); hist_append();
               } else if (!strcmp(cmd, "tweak_del")) {
@@ -1836,6 +1848,12 @@ jobs:
               int s, one = 1; struct sockaddr_in a;
               signal(SIGPIPE, SIG_IGN);
               if (load_key()) { perror("access key"); return 1; }
+          #ifdef __APPLE__
+              {   /* iOS gives a third-party service little memory and kills it above that: ask for more */
+                  fn_msctl ms = (fn_msctl)dlsym(RTLD_DEFAULT, "memorystatus_control");
+                  if (!ms || ms(6, getpid(), 256, NULL, 0)) fprintf(stderr, "memory limit not raised (%s)\n", strerror(errno));
+              }
+          #endif
               s = socket(AF_INET, SOCK_STREAM, 0);
               setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
               memset(&a, 0, sizeof a);
@@ -2017,7 +2035,7 @@ jobs:
           function loadRam(){var b=$("ramlist");b.textContent="Loading...";ajax("ram","",function(x){var n=0;b.textContent="";if(x.status!=200){b.textContent="Failed ("+x.status+")";return}x.responseText.split("\n").forEach(function(l){var f=l.split("\t"),c,s,w;if(f[0]=="E"){b.textContent=f[1]}else if(f[0]=="P"){c=box();c.dataset.id=f[1];c.disabled=f[6]=="1";s=+f[5]<0?"":+f[5]<=2?", background":+f[5]>=10?", in use":", active";row(b,c,f[2]+" - "+mb(f[4])+s+(f[6]=="1"?" (protected)":""));n++}else if(f[0]=="W"){w=document.createElement("div");w.textContent=f[1];b.appendChild(w)}});if(!n&&!b.textContent)b.textContent="No apps running."})}
           function closeSel(){var ids=[].filter.call($("ramlist").querySelectorAll("input"),function(c){return c.checked}).map(function(c){return c.dataset.id});if(ids.length)run("ram_free","&mode=sel&pids="+ids.join(","),"Close "+ids.length+" app(s)?",loadRam)}
           function dig(){run("dig","&path="+encodeURIComponent($("digpath").value))}
-          function findTweaks(){var b=$("twlist");b.textContent="Searching...";ajax("tweaks","",function(x){var k=[],it=[],msg="",d,n=0,w;b.textContent="";if(x.status!=200){b.textContent="Failed ("+x.status+")";return}x.responseText.split("\n").forEach(function(l){var f=l.split("\t");if(f[0]=="E")msg=f[1];else if(f[0]=="K")k.push(f[1]);else if(f[0]=="L")it.push(f);else if(f[0]=="W")msg+=(msg?" ":"")+f[1]});if(k.length){d=document.createElement("button");d.textContent="Clean up "+k.length+" removed package(s)";d.onclick=function(){run("tweak_purge","","Purge the leftover settings of "+k.length+" removed package(s): "+k.slice(0,4).join(", ")+"?",findTweaks)};b.appendChild(d)}it.forEach(function(f){var c=box();c.dataset.id=f[1];c.disabled=+f[5]<7;row(b,c,(f[2]=="settings"?"Settings file":f[2]=="folder"?"Folder":"Not in any package")+": "+f[3]+" - "+mb(f[4])+(+f[5]<7?" (changed this week, kept)":", unchanged "+f[5]+" days"));n++});if(n){d=document.createElement("button");d.className="max";d.textContent="Delete selected";d.onclick=delTweaks;b.appendChild(d)}if(msg){w=document.createElement("div");w.textContent=msg;b.appendChild(w)}if(!n&&!k.length&&!msg)b.textContent="No leftovers found."})}
+          function findTweaks(){var b=$("twlist");b.textContent="Searching...";ajax("tweaks","",function(x){var k=[],it=[],msg="",d,n=0,w;b.textContent="";if(x.status!=200){b.textContent=x.status?"Failed ("+x.status+")":"DeepSweep stopped answering. Wait 20 seconds, reload the page and try again. If it happens again, the log is /var/jb/var/log/deepsweep.log.";return}x.responseText.split("\n").forEach(function(l){var f=l.split("\t");if(f[0]=="E")msg=f[1];else if(f[0]=="K")k.push(f[1]);else if(f[0]=="L")it.push(f);else if(f[0]=="W")msg+=(msg?" ":"")+f[1]});if(k.length){d=document.createElement("button");d.textContent="Clean up "+k.length+" removed package(s)";d.onclick=function(){run("tweak_purge","","Purge the leftover settings of "+k.length+" removed package(s): "+k.slice(0,4).join(", ")+"?",findTweaks)};b.appendChild(d)}it.forEach(function(f){var c=box();c.dataset.id=f[1];c.disabled=+f[5]<7;row(b,c,(f[2]=="settings"?"Settings file":f[2]=="folder"?"Folder":"Not in any package")+": "+f[3]+" - "+mb(f[4])+(+f[5]<7?" (changed this week, kept)":", unchanged "+f[5]+" days"));n++});if(n){d=document.createElement("button");d.className="max";d.textContent="Delete selected";d.onclick=delTweaks;b.appendChild(d)}if(msg){w=document.createElement("div");w.textContent=msg;b.appendChild(w)}if(!n&&!k.length&&!msg)b.textContent="No leftovers found."})}
           function delTweaks(){var ids=[].filter.call($("twlist").querySelectorAll("input"),function(c){return c.checked}).map(function(c){return c.dataset.id});if(ids.length)run("tweak_del","&ids="+ids.join(","),"Permanently delete "+ids.length+" item(s)? A tweak you installed by hand can look like a leftover.",findTweaks)}
           $("auto").onchange=function(){rq("auto","&on="+(this.checked?1:0)).send()};
           st();
