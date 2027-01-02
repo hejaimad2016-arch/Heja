@@ -1534,6 +1534,33 @@ jobs:
               return x < y ? 1 : x > y ? -1 : 0;
           }
 
+          static char g_query[64];   /* a tweak name typed on the page: search for it instead of the automatic list */
+          static int g_hidden;
+          static void tw_scan_query(void) {
+              static const char *dirs[] = {R("/var/mobile"), R("/var/mobile/Library"), R("/var/mobile/Library/Application Support"),
+                                           R("/var/mobile/Library/Preferences"), R("/var/mobile/Documents")};
+              static const char *ios[] = {"Library", "Documents", "Media", "Containers", "Downloads", "Applications", "DeepSweepTrash",
+                  "Accounts", "AddressBook", "Application Support", "Caches", "Calendar", "CallHistoryDB", "Cookies", "Health", "HomeKit", "Keyboard",
+                  "Logs", "Mail", "Messages", "Mobile Documents", "Notes", "Passes", "Preferences", "Safari", "SMS", "SpringBoard", "Voicemail", "WebKit"};
+              for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+                  DIR *d = opendir(dirs[i]); struct dirent *e;
+                  if (!d) continue;
+                  while ((e = readdir(d))) {
+                      char name[200], pth[1300], real[PATH_MAX], *dot; int skip = 0;
+                      if (e->d_name[0] == '.' || !strcasestr(e->d_name, g_query) || !strncmp(e->d_name, "com.apple.", 10) ||
+                          !strncmp(e->d_name, "group.", 6) || !strncmp(e->d_name, "systemgroup.", 12)) continue;
+                      for (size_t k = 0; k < sizeof ios / sizeof *ios; k++) if (!strcasecmp(e->d_name, ios[k])) skip = 1;
+                      if (skip) continue;
+                      snprintf(name, sizeof name, "%.199s", e->d_name);
+                      if ((dot = strrchr(name, '.')) && !strcasecmp(dot, ".plist")) *dot = 0;
+                      snprintf(pth, sizeof pth, "%.1000s/%.255s", dirs[i], e->d_name);
+                      canon(pth, real, sizeof real);
+                      if (tw_protected(name) || tw_known_name(name) || tw_owned_path(real)) { g_hidden++; continue; }
+                      pend_add(name, pth, "match");
+                  }
+                  closedir(d);
+              }
+          }
           static int tw_scan(void) {   /* -1 = cannot tell what is installed, so nothing is offered */
               static const char *skip1[] = {"Preferences", "Caches", "SplashBoard", "ControlCenter", "Logs", "Application Support", "Saved Application State",
                                             "HTTPStorages", "WebKit", "Cookies", "Keychains", "Containers", "Mobile Documents", "Safari"};
@@ -1541,11 +1568,17 @@ jobs:
               static const char *pay[] = {R("/var/jb/Library/MobileSubstrate/DynamicLibraries"), R("/var/jb/usr/lib/TweakInject"), R("/var/jb/Library/PreferenceBundles"),
                                           R("/var/jb/Library/PreferenceLoader/Preferences"), R("/var/jb/Library/LaunchDaemons"), R("/var/jb/Library/Themes"),
                                           R("/var/jb/Library/Application Support"), R("/var/jb/Applications")};
-              g_ncd = 0; g_twerr[0] = 0;
+              g_ncd = 0; g_twerr[0] = 0; g_hidden = 0;
               load_ex();
               if (!build_installed()) { snprintf(g_twerr, sizeof g_twerr, "Cannot verify which apps are installed, so nothing is listed."); return -1; }
               if (!tw_load_owned()) { snprintf(g_twerr, sizeof g_twerr, "Cannot read the package file lists, so nothing is listed."); return -1; }
               g_npend = 0; memset(g_first2, 0, sizeof g_first2);
+              if (g_query[0]) {
+                  tw_scan_query(); tw_search_tweaks();
+                  for (int i = 0; i < g_npend; i++) if (g_pend[i].used) g_hidden++; else cand_add(g_pend[i].kind, g_pend[i].path);
+                  qsort(g_cd, (size_t)g_ncd, sizeof g_cd[0], cmp_cand);
+                  return g_ncd;
+              }
               tw_scan_prefs(R("/var/jb/var/mobile/Library/Preferences"), 0);
               tw_scan_prefs(R("/var/mobile/Library/Preferences"), 1);
               tw_scan_prefs(R("/var/jb/var/root/Library/Preferences"), 0);
@@ -1595,6 +1628,7 @@ jobs:
               char rc[64][64]; int n = tw_scan(), nrc = tw_list_rc(rc, 64);
               if (n < 0) OUT("E\t%s\n", g_twerr);
               for (int i = 0; i < nrc; i++) OUT("K\t%s\n", rc[i]);
+              if (g_hidden) OUT("W\t%d match(es) left out: an installed app or tweak uses that name.\n", g_hidden);
               for (int i = 0; i < g_ncd; i++) OUT("L\t%016llx\t%s\t%s\t%llu\t%ld\n", g_cd[i].id, g_cd[i].kind, g_cd[i].path + strlen(P_ROOT), g_cd[i].b, g_cd[i].days);
               OUT("N\t%d\t%d\n", g_ncd, nrc);
           }
@@ -1620,7 +1654,17 @@ jobs:
                   if (strlen(tok) != 16) { OUT("skipped %.18s: not an item id\n", tok); continue; }
                   for (int i = 0; i < g_ncd; i++) if (g_cd[i].id == id) found = i;
                   if (found < 0) { OUT("skipped %s: not a leftover any more\n", tok); continue; }
-                  if (g_cd[found].locked) { OUT("skipped %s: changed in the last 7 days\n", g_cd[found].path + strlen(P_ROOT)); continue; }
+                  if (g_cd[found].locked && strcmp(g_cd[found].kind, "match")) { OUT("skipped %s: changed in the last 7 days\n", g_cd[found].path + strlen(P_ROOT)); continue; }
+                  if (!strcmp(g_cd[found].kind, "match")) {   /* typed search: set aside, so a wrong tick can be undone */
+                      char dst[1600], flat[700]; const char *src = g_cd[found].path;
+                      snprintf(flat, sizeof flat, "%s", src + strlen(R("/var/mobile/")));
+                      for (char *c = flat; *c; c++) if (*c == '/') *c = '_';
+                      mkdir(R("/var/mobile/DeepSweepTrash"), 0755);
+                      snprintf(dst, sizeof dst, "%s/%ld_%s", R("/var/mobile/DeepSweepTrash"), (long)time(NULL), flat);
+                      if (rename(src, dst)) note_err("cannot move", src, errno);
+                      else OUT("moved %s to %s\n", src + strlen(P_ROOT), dst + strlen(P_ROOT));
+                      continue;
+                  }
                   g_wb = g_wn = 0;
                   {
                       struct stat st;
@@ -1736,6 +1780,13 @@ jobs:
               fclose(f);
           }
 
+          static void set_query(const char *q) {   /* the name typed on the page, if any */
+              char raw[200] = "";
+              g_query[0] = 0;
+              if (!qget(q, "name", raw, sizeof raw)) return;
+              urldecode(raw);
+              snprintf(g_query, sizeof g_query, "%s", strlen(raw) >= 4 && strlen(raw) < sizeof g_query ? raw : "/");   /* "/" matches nothing */
+          }
           static void api(FILE *o, const char *cmd, const char *q) {
               char v[16] = "";
               if (!strcmp(cmd, "status")) {
@@ -1762,13 +1813,13 @@ jobs:
                   if (qget(q, "list", list, sizeof list)) n = excl_save(list);
                   if (n < 0) fputs("error\n", o); else fprintf(o, "saved %d\n", n);
               } else if (!strcmp(cmd, "tweaks")) {
-                  head(o, 200, "text/plain"); g_out = o; fputs("leftover search: started\n", stderr); api_tweaks(); fprintf(stderr, "leftover search: finished, %d items\n", g_ncd);
+                  set_query(q); head(o, 200, "text/plain"); g_out = o; fputs("leftover search: started\n", stderr); api_tweaks(); fprintf(stderr, "leftover search: finished, %d items\n", g_ncd);
               } else if (!strcmp(cmd, "tweak_purge")) {
                   head(o, 200, "text/plain"); g_out = o; g_tee = fopen(LASTRUN_PATH, "w"); run_purge(); tee_close(); hist_append();
               } else if (!strcmp(cmd, "tweak_del")) {
                   static char ids[16384]; ids[0] = 0;
                   if (!qget(q, "ids", ids, sizeof ids)) { head(o, 400, "text/plain"); fputs("no ids\n", o); }
-                  else { head(o, 200, "text/plain"); g_out = o; g_tee = fopen(LASTRUN_PATH, "w"); run_tweak_del(ids); tee_close(); hist_append(); }
+                  else { head(o, 200, "text/plain"); g_out = o; g_tee = fopen(LASTRUN_PATH, "w"); set_query(q); run_tweak_del(ids); tee_close(); hist_append(); }
               } else if (!strcmp(cmd, "dig")) {
                   char pth[1024] = "";
                   qget(q, "path", pth, sizeof pth); urldecode(pth);
@@ -1996,7 +2047,9 @@ jobs:
           <div id="ramlist"></div><button onclick="closeSel()">Close selected</button>
           <button class="max" onclick="run('respring','','Respring now? The screen goes black for a few seconds.')">Respring</button></details>
           <details ontoggle="if(this.open)findTweaks()"><summary>Leftover tweak files</summary>
-          <p>Settings and files that tweaks you removed left behind. Nothing is ticked by default and items changed in the last 7 days stay locked. A tweak you installed by hand can show up as "not in any package", so only tick what you recognise.</p>
+          <p>Settings and files that tweaks you removed left behind. Nothing is ticked by default and items changed in the last 7 days stay locked. A tweak you installed by hand can show up as "not in any package", so only tick what you recognise. Search by name also looks in iOS folders; what you tick there is moved to /var/mobile/DeepSweepTrash, not deleted.</p>
+          <input type="text" id="twname" placeholder="Name of a deleted tweak, 4+ letters" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <button onclick="findTweaks()">Search by name (empty box: automatic list)</button>
           <div id="twlist"></div></details>
           <details><summary>Look inside a folder</summary>
           <p>Shows what takes the space inside a system or jailbreak folder. Read only. Personal data like Photos, Messages and Mail is off limits.</p>
@@ -2035,8 +2088,8 @@ jobs:
           function loadRam(){var b=$("ramlist");b.textContent="Loading...";ajax("ram","",function(x){var n=0;b.textContent="";if(x.status!=200){b.textContent="Failed ("+x.status+")";return}x.responseText.split("\n").forEach(function(l){var f=l.split("\t"),c,s,w;if(f[0]=="E"){b.textContent=f[1]}else if(f[0]=="P"){c=box();c.dataset.id=f[1];c.disabled=f[6]=="1";s=+f[5]<0?"":+f[5]<=2?", background":+f[5]>=10?", in use":", active";row(b,c,f[2]+" - "+mb(f[4])+s+(f[6]=="1"?" (protected)":""));n++}else if(f[0]=="W"){w=document.createElement("div");w.textContent=f[1];b.appendChild(w)}});if(!n&&!b.textContent)b.textContent="No apps running."})}
           function closeSel(){var ids=[].filter.call($("ramlist").querySelectorAll("input"),function(c){return c.checked}).map(function(c){return c.dataset.id});if(ids.length)run("ram_free","&mode=sel&pids="+ids.join(","),"Close "+ids.length+" app(s)?",loadRam)}
           function dig(){run("dig","&path="+encodeURIComponent($("digpath").value))}
-          function findTweaks(){var b=$("twlist");b.textContent="Searching...";ajax("tweaks","",function(x){var k=[],it=[],msg="",d,n=0,w;b.textContent="";if(x.status!=200){b.textContent=x.status?"Failed ("+x.status+")":"DeepSweep stopped answering. Wait 20 seconds, reload the page and try again. If it happens again, the log is /var/jb/var/log/deepsweep.log.";return}x.responseText.split("\n").forEach(function(l){var f=l.split("\t");if(f[0]=="E")msg=f[1];else if(f[0]=="K")k.push(f[1]);else if(f[0]=="L")it.push(f);else if(f[0]=="W")msg+=(msg?" ":"")+f[1]});if(k.length){d=document.createElement("button");d.textContent="Clean up "+k.length+" removed package(s)";d.onclick=function(){run("tweak_purge","","Purge the leftover settings of "+k.length+" removed package(s): "+k.slice(0,4).join(", ")+"?",findTweaks)};b.appendChild(d)}it.forEach(function(f){var c=box();c.dataset.id=f[1];c.disabled=+f[5]<7;row(b,c,(f[2]=="settings"?"Settings file":f[2]=="folder"?"Folder":"Not in any package")+": "+f[3]+" - "+mb(f[4])+(+f[5]<7?" (changed this week, kept)":", unchanged "+f[5]+" days"));n++});if(n){d=document.createElement("button");d.className="max";d.textContent="Delete selected";d.onclick=delTweaks;b.appendChild(d)}if(msg){w=document.createElement("div");w.textContent=msg;b.appendChild(w)}if(!n&&!k.length&&!msg)b.textContent="No leftovers found."})}
-          function delTweaks(){var ids=[].filter.call($("twlist").querySelectorAll("input"),function(c){return c.checked}).map(function(c){return c.dataset.id});if(ids.length)run("tweak_del","&ids="+ids.join(","),"Permanently delete "+ids.length+" item(s)? A tweak you installed by hand can look like a leftover.",findTweaks)}
+          var TQ="";function findTweaks(){var t=$("twname").value.trim();TQ=t?"&name="+encodeURIComponent(t):"";var b=$("twlist");b.textContent="Searching...";ajax("tweaks",TQ,function(x){var k=[],it=[],msg="",d,n=0,w;b.textContent="";if(x.status!=200){b.textContent=x.status?"Failed ("+x.status+")":"DeepSweep stopped answering. Wait 20 seconds, reload the page and try again. If it happens again, the log is /var/jb/var/log/deepsweep.log.";return}x.responseText.split("\n").forEach(function(l){var f=l.split("\t");if(f[0]=="E")msg=f[1];else if(f[0]=="K")k.push(f[1]);else if(f[0]=="L")it.push(f);else if(f[0]=="W")msg+=(msg?" ":"")+f[1]});if(k.length){d=document.createElement("button");d.textContent="Clean up "+k.length+" removed package(s)";d.onclick=function(){run("tweak_purge","","Purge the leftover settings of "+k.length+" removed package(s): "+k.slice(0,4).join(", ")+"?",findTweaks)};b.appendChild(d)}it.forEach(function(f){var c=box();c.dataset.id=f[1];var m=f[2]=="match";c.disabled=!m&&+f[5]<7;row(b,c,(f[2]=="settings"?"Settings file":f[2]=="folder"?"Folder":m?"Name match":"Not in any package")+": "+f[3]+" - "+mb(f[4])+(!m&&+f[5]<7?" (changed this week, kept)":", unchanged "+f[5]+" days"));n++});if(n){d=document.createElement("button");d.className="max";d.textContent=TQ?"Move selected to trash":"Delete selected";d.onclick=delTweaks;b.appendChild(d)}if(msg){w=document.createElement("div");w.textContent=msg;b.appendChild(w)}if(!n&&!k.length&&!msg)b.textContent="No leftovers found."})}
+          function delTweaks(){var ids=[].filter.call($("twlist").querySelectorAll("input"),function(c){return c.checked}).map(function(c){return c.dataset.id});if(ids.length)run("tweak_del","&ids="+ids.join(",")+TQ,TQ?"Move "+ids.length+" item(s) to DeepSweepTrash?":"Permanently delete "+ids.length+" item(s)? A tweak you installed by hand can look like a leftover.",findTweaks)}
           $("auto").onchange=function(){rq("auto","&on="+(this.checked?1:0)).send()};
           st();
           </script></body></html>
